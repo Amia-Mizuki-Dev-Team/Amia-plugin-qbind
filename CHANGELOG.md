@@ -2,6 +2,11 @@
 
 All notable changes to QBind are documented here.
 
+## [2026-11-14]
+
+### Added
+- `qgverify [真实群号]`：Bot SUPERUSER 在群内把本群已声明（`declared`）或待真实群号审核（`pending_verification`）的真实群号推进为 `verified`（`verification_source=qbind:superuser`），供未启用 SMTP 的部署使用，也允许启用 SMTP 的部署跳过邮箱验证码；审计日志的 `group.verified` 事件记录该来源以便追溯。权限在 matcher 层由 `SUPERUSER` 拦截；可选参数只能重复已声明的群号，不一致或不支持的状态会被拒绝且不改写记录；真实群号已被其他群占用时回冲突文案。本验证不等于操作者本人 QQ 邮箱认证。
+
 ## [2026-10-28]
 
 ### Changed

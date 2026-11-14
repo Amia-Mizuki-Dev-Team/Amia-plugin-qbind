@@ -754,6 +754,7 @@ _BINDING_COMMANDS = frozenset(
         "qgstatus",
         "qgunbind",
         "qgrebind",
+        "qgverify",
     }
 )
 _INFORMATION_COMMANDS = frozenset({"help", "menu", "qhelp", "帮助", "菜单"})

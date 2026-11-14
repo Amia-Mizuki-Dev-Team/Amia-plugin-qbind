@@ -2140,13 +2140,14 @@ class QbindStore:
                     "the real group ID is already verified for another virtual group"
                 )
             now = _now()
-            connection.execute(
+            expected = current.version if expected_version is None else expected_version
+            cursor = connection.execute(
                 """
                 UPDATE group_bindings
                 SET binding_status = ?, verification_source = ?, verified_by = ?,
                     verified_at = ?, updated_at = ?, version = version + 1,
                     last_error = NULL
-                WHERE bot_scope = ? AND virtual_group_id = ?
+                WHERE bot_scope = ? AND virtual_group_id = ? AND version = ?
                 """,
                 (
                     GROUP_VERIFIED,
@@ -2156,8 +2157,15 @@ class QbindStore:
                     now,
                     scope,
                     virtual_id,
+                    expected,
                 ),
             )
+            if cursor.rowcount != 1:
+                # Optimistic lock: the caller verified a snapshot that another
+                # writer has already replaced, so no audit row may claim it.
+                raise QbindStorageError(
+                    "group binding changed since it was read (version conflict)"
+                )
             self._audit_tx(
                 connection,
                 event_type="group.verified",

@@ -32,6 +32,7 @@ QBind 是 Amia 插件生态唯一的个人/群组身份绑定边界。它负责�
 - `qgbind <真实群号>`：必须在群聊中由群主/管理员或 Bot SUPERUSER 发起当前虚拟群绑定。
 - `qgconfirm <请求令牌>`：重新检查当前 Bot、群、发起人和权限后提交群映射声明。
 - `qgcode <6位验证码>`：在邮箱模式下提交发送到操作者本人 QQ 邮箱的验证码，完成群 `verified` 认证。
+- `qgverify [真实群号]`：仅 Bot SUPERUSER、仅在群内可用；把本群**已声明**或**待真实群号审核**（`pending_verification`）的真实群号推进为 `verified`，可选参数只能重复该群号，本指令不会改写它。启用 SMTP 的部署里它允许 SUPERUSER 跳过邮箱验证码；审计日志记录 `verification_source=qbind:superuser`。它是管理员可信裁定，不等同于操作者本人 QQ 邮箱认证。
 - `qgcancel <请求令牌>`：取消当前群的待确认请求。
 - `qgstatus`：查询当前虚拟群的状态。
 - `qgunbind`：创建并确认当前群解绑；只撤销群映射，不删除成员个人档案。
@@ -47,7 +48,7 @@ QBind 是 Amia 插件生态唯一的个人/群组身份绑定边界。它负责�
 4. QGroupBind 保存候选真实群号和群名为 `pending_verification`，验证码只发到发起人本人已认证的 `<QQ号>@qq.com`。
 5. 发起人发送 `qgcode <6位验证码>`，群映射进入 `verified`；之后普通群业务才会放行，并可显示“你的档案已分享至 `<群名>`”。
 
-未启用邮箱认证时，流程退化为 `qbind -> confirm_bind` 和 `qgbind -> qgconfirm` 的本地声明兼容模式；这只适合开发/迁移，不满足“本人 QQ 邮箱 + 操作者本人 QQ 邮箱”安全要求。
+未启用邮箱认证时，流程退化为 `qbind -> confirm_bind` 和 `qgbind -> qgconfirm` 的本地声明兼容模式；这只适合开发/迁移，不满足“本人 QQ 邮箱 + 操作者本人 QQ 邮箱”安全要求。此时 Bot SUPERUSER 可以在群内用 `qgverify` 把本群已声明的映射推进为 `verified`（记录 `verification_source=qbind:superuser`）；启用 SMTP 的部署里该指令同样接受 `pending_verification`（待真实群号审核）状态，SUPERUSER 可据此跳过邮箱验证码，审计日志保留 `verification_source=qbind:superuser` 以便追溯。但该状态只表示管理员可信裁定，不代表任何邮箱已通过验证。
 
 ## 使用前身份门禁
 

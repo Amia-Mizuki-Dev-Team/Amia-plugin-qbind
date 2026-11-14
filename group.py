@@ -19,6 +19,7 @@ from nonebot import get_driver, on_command
 from nonebot.adapters import Message
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
 from nonebot.params import CommandArg
+from nonebot.permission import SUPERUSER
 
 from .failure_log import install_failure_handler
 from .gensokyo import GensokyoMappingClient, GensokyoMappingError
@@ -1487,6 +1488,133 @@ async def qgcode_handler(
         except Exception:
             logger.exception("group verification fallback reply also failed")
     await qgcode.finish()
+
+
+qgverify = on_command("qgverify", permission=SUPERUSER, priority=5, block=False)
+
+
+@qgverify.handle()
+async def qgverify_handler(event: GroupMessageEvent, arg: Message = CommandArg()):
+    """Promote the current group's declared mapping to verified as a SUPERUSER.
+
+    This is the trusted verification source used when SMTP is not enabled.  It
+    never rewrites the real group number: the number must already be declared
+    in this group, and an optional argument may only repeat it.
+    """
+    context = _context(event)
+    if context is None:
+        await qgverify.finish(
+            _message("### ❌ 无法验证群绑定\n\n> `qgverify` 只能在群聊中使用。")
+        )
+    scope, user_id, group_id = context
+    record = _store().get_group(scope, group_id)
+    if record is None or not record.real_group_id:
+        await qgverify.finish(
+            _message(
+                "### ❌ 当前群还没有声明真实群号\n\n"
+                "> 请先在本群发送 `qgbind <真实群号>` 完成声明。",
+                _group_action_buttons(include_bind=True),
+            )
+        )
+    if record.binding_status == GROUP_VERIFIED:
+        await qgverify.finish(
+            _message(
+                "### ℹ️ 本群已经验证通过\n\n"
+                f"> 真实群号：`{record.real_group_id}`\n"
+                "> 无需重复验证。",
+                _group_action_buttons(include_status=True),
+            )
+        )
+    if record.binding_status not in {GROUP_DECLARED, GROUP_PENDING_VERIFICATION}:
+        await qgverify.finish(
+            _message(
+                "### ❌ 当前群绑定状态不可验证\n\n"
+                f"> 当前状态：`{_status_label(record.binding_status)}`\n"
+                "> 该指令只把已声明/待审核的映射推进为已验证。",
+                _group_action_buttons(include_status=True),
+            )
+        )
+    requested = arg.extract_plain_text().strip()
+    if requested and requested != record.real_group_id:
+        await qgverify.finish(
+            _message(
+                "### ❌ 真实群号不一致\n\n"
+                f"> 本群已声明：`{record.real_group_id}`\n"
+                f"> 本次输入：`{requested}`\n"
+                "> 本指令不会改写真实群号；如需更换请先 `qgbind` 或 `qgrebind`。",
+                _group_action_buttons(include_status=True),
+            )
+        )
+    try:
+        verified = _store().verify_group(
+            bot_scope=scope,
+            virtual_group_id=group_id,
+            verified_by=user_id,
+            verification_source="qbind:superuser",
+            expected_version=record.version,
+        )
+    except BindingConflictError:
+        logger.exception("superuser group verification hit a real-group conflict")
+        await qgverify.finish(
+            _message(
+                "### ❌ 该真实群号已被其他群占用\n\n"
+                f"> 真实群号：`{record.real_group_id}`\n"
+                "> 本群记录未被改动；请管理员先处理占用该群号的其他群绑定。",
+                _group_action_buttons(include_status=True),
+            )
+        )
+    except QbindStorageError as error:
+        logger.exception("superuser group verification could not be saved")
+        await qgverify.finish(
+            _message(
+                f"### ❌ 群绑定验证失败\n\n> {error}",
+                _group_action_buttons(include_status=True),
+            )
+        )
+    from . import _publish_verified_membership, sync_verified_pair
+
+    try:
+        await sync_verified_pair(scope, user_id, group_id)
+    except QbindStorageError as error:
+        # Raised before any remote write when the operator's own binding is not
+        # verified (get_verified_pair returns None), so never blame GSK here.
+        logger.info(
+            "superuser group verification skipped the GSK pair sync: %s", error
+        )
+        await qgverify.finish(
+            _message(
+                "### ⚠️ 本地已验证，但未执行远端同步\n\n"
+                "> 未执行远端同步：操作者个人绑定尚未验证（本地已验证已保留）。",
+                _group_action_buttons(include_status=True),
+            )
+        )
+    except Exception:
+        logger.exception(
+            "superuser group verification succeeded but GSK pair sync failed"
+        )
+        await qgverify.finish(
+            _message(
+                "### ⚠️ 本地已验证，但 GSK 成对映射同步失败\n\n"
+                "> 本地群绑定状态已保留为已验证；远端结果可能未知，请显式对账后再恢复。",
+                _group_action_buttons(include_status=True),
+            )
+        )
+    await _publish_verified_membership(
+        self_id=scope,
+        group_id=group_id,
+        user_id=user_id,
+        group_name=verified.group_name,
+        source="qbind.superuser_group_verified",
+    )
+    await qgverify.finish(
+        _message(
+            "### ✅ 群绑定已验证\n\n"
+            f"> 真实群号：`{verified.real_group_id}`\n"
+            f"> 验证来源：`{verified.verification_source}`\n"
+            "> SUPERUSER 裁定只代表本地可信验证，不等同于操作者本人 QQ 邮箱认证。",
+            _group_action_buttons(include_status=True),
+        )
+    )
 
 
 qgcancel = on_command("qgcancel", priority=5, block=False)
