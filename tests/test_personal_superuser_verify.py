@@ -28,12 +28,16 @@ from src.plugins.qbind.storage import (
     PERSONAL_DECLARED,
     PERSONAL_REVOKED,
     PERSONAL_VERIFIED,
+    BindingConflictError,
+    BindingVersionConflictError,
     _digest,
 )
 
 
 SCOPE = "bot-a"
 TARGET = "11223344"
+CANONICAL = "55667788"
+OTHER_ACCOUNT = "22334455"
 OPERATOR = "99887766"
 VIRTUAL_GROUP = "virtual-group-7"
 REAL_GROUP = "389876336"
@@ -372,6 +376,117 @@ class TestAccessGuardPipeline(AcceptanceBase):
             any("个人绑定已验证" in text for text in bot.sent),
             f"handler receipt missing from {bot.sent!r}",
         )
+
+
+class TestCanonicalLookup(PersonalVerifyBase):
+    """Forwarded deployments key the row by the session account, not the QQ."""
+
+    def test_single_canonical_hit_verifies_that_external_account(self):
+        declared = self.declare(canonical=CANONICAL)
+        sync = AsyncMock()
+
+        with patch.object(qbind, "sync_verified_personal_mapping", sync):
+            message = self.invoke(self.operator_event(), CANONICAL)
+
+        record = self.store().get_personal(SCOPE, TARGET)
+        self.assertEqual(record.binding_status, PERSONAL_VERIFIED)
+        self.assertEqual(record.external_user_id, TARGET)
+        self.assertEqual(record.canonical_user_id, CANONICAL)
+        self.assertEqual(record.version, declared.version + 1)
+        # Both identifiers must be visible so the operator can cross-check the
+        # record that was promoted.
+        self.assertIn(f"外部账号：`{TARGET}`", message)
+        self.assertIn(f"绑定 QQ：`{CANONICAL}`", message)
+        sync.assert_awaited_once_with(SCOPE, TARGET)
+        # The canonical value is never used as an external key.
+        self.assertIsNone(self.store().get_personal(SCOPE, CANONICAL))
+
+    def test_multiple_canonical_hits_are_refused_without_a_write(self):
+        self.declare(canonical=CANONICAL)
+        verified = self.store().verify_personal(
+            bot_scope=SCOPE,
+            external_user_id=TARGET,
+            verified_by="previous-reviewer",
+            verification_source="test:review",
+        )
+        other = self.store().declare_personal(
+            bot_scope=SCOPE,
+            external_user_id=OTHER_ACCOUNT,
+            canonical_user_id=CANONICAL,
+            bound_by_user_id=OTHER_ACCOUNT,
+            verification_source="test:declaration",
+            allow_verified_canonical_reuse=True,
+        )
+        approve = MagicMock()
+
+        with patch.object(qbind, "approve_personal_binding", approve):
+            message = self.invoke(self.operator_event(), CANONICAL)
+
+        self.assertIn("对应多个虚拟账号", message)
+        self.assertIn(f"`{TARGET}`", message)
+        self.assertIn(f"`{OTHER_ACCOUNT}`", message)
+        approve.assert_not_called()
+        self.assertEqual(
+            self.store().get_personal(SCOPE, TARGET).version, verified.version
+        )
+        current = self.store().get_personal(SCOPE, OTHER_ACCOUNT)
+        self.assertEqual(current.binding_status, PERSONAL_DECLARED)
+        self.assertEqual(current.version, other.version)
+
+
+class TestSyncFailureReporting(PersonalVerifyBase):
+    def test_cross_bot_conflict_asks_for_reconciliation_instead_of_a_retry(self):
+        self.declare()
+        sync = AsyncMock(side_effect=BindingConflictError("cross-bot mismatch"))
+
+        with patch.object(qbind, "sync_verified_personal_mapping", sync):
+            message = self.invoke(self.operator_event())
+
+        self.assertIn("GSK 跨 Bot 映射冲突", message)
+        self.assertIn("人工对账", message)
+        self.assertNotIn("可稍后重试", message)
+        record = self.store().get_personal(SCOPE, TARGET)
+        self.assertEqual(record.binding_status, PERSONAL_VERIFIED)
+        self.assertEqual(record.verification_source, "qbind:superuser")
+
+
+class TestVersionGuard(PersonalVerifyBase):
+    def test_handler_passes_the_version_it_read(self):
+        self.declare()
+        approve = MagicMock(side_effect=BindingVersionConflictError("changed"))
+
+        with patch.object(qbind, "approve_personal_binding", approve):
+            message = self.invoke(self.operator_event())
+
+        self.assertIn("个人绑定在验证前已被修改", message)
+        kwargs = approve.call_args.kwargs
+        self.assertEqual(kwargs["user_id"], TARGET)
+        self.assertEqual(kwargs["expected_version"], 1)
+        self.assertEqual(
+            self.store().get_personal(SCOPE, TARGET).binding_status, PERSONAL_DECLARED
+        )
+
+    def test_stale_version_is_rejected_even_when_already_verified(self):
+        self.declare()
+        first = self.store().verify_personal(
+            bot_scope=SCOPE,
+            external_user_id=TARGET,
+            verified_by="first-reviewer",
+            verification_source="test:review",
+        )
+
+        with self.assertRaises(BindingVersionConflictError):
+            self.store().verify_personal(
+                bot_scope=SCOPE,
+                external_user_id=TARGET,
+                verified_by=OPERATOR,
+                verification_source="test:super",
+                expected_version=first.version - 1,
+            )
+
+        record = self.store().get_personal(SCOPE, TARGET)
+        self.assertEqual(record.version, first.version)
+        self.assertEqual(record.verified_by, "first-reviewer")
 
 
 if __name__ == "__main__":

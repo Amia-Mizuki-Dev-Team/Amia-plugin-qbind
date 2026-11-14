@@ -64,6 +64,7 @@ from .storage import (
     REQUEST_FAILED,
     REQUEST_PENDING,
     BindingConflictError,
+    BindingVersionConflictError,
     ConfirmationRequest,
     EmailChallenge,
     GroupUserMembership,
@@ -605,6 +606,7 @@ def approve_personal_binding(
     verified_by: object,
     verification_source: str,
     operation_id: Optional[str] = None,
+    expected_version: Optional[int] = None,
 ):
     """Promote a declaration only after an external trusted verifier acted."""
 
@@ -614,6 +616,7 @@ def approve_personal_binding(
         verified_by=str(verified_by),
         verification_source=verification_source,
         operation_id=operation_id,
+        expected_version=expected_version,
     )
 
 
@@ -2337,23 +2340,47 @@ async def qbindverify_handler(event: MessageEvent, arg: Message = CommandArg()):
     scope = str(getattr(event, "self_id", "")).strip()
     operator = str(event.get_user_id())
     requested = arg.extract_plain_text().strip()
-    invalid = _validate_qq(requested) if requested else "请输入要验证的 QQ 号。"
+    invalid = (
+        _validate_qq(requested)
+        if requested
+        else "请输入要验证的 QQ 号或虚拟账号 ID。"
+    )
     if invalid:
         await qbindverify.finish(
             _reply(
                 "### ❌ 参数格式不正确\n\n"
-                "> 用法：`qbindverify <QQ号>`\n"
+                "> 用法：`qbindverify <QQ号>` 或 `qbindverify <虚拟账号ID>`\n"
                 f"> {invalid}"
             )
         )
+    candidates = []
     try:
-        current = get_store().get_personal(scope, requested)
+        store = get_store()
+        current = store.get_personal(scope, requested)
+        if current is None:
+            # The parameter is documented as a QQ number, but the record is
+            # keyed by the session account.  Fall back to the canonical value
+            # only when it names exactly one active record.
+            candidates = store.list_active_personal_by_canonical(scope, requested)
+            if len(candidates) == 1:
+                current = candidates[0]
     except Exception:
         logger.exception("superuser personal verification could not read the binding")
         await qbindverify.finish(
             _reply(
                 "### ⚠️ 个人绑定暂不可用\n\n"
                 "> QBind 本地状态读取失败，本次未修改任何绑定。"
+            )
+        )
+    if current is None and len(candidates) > 1:
+        externals = "、".join(f"`{row.external_user_id}`" for row in candidates)
+        await qbindverify.finish(
+            _reply(
+                "### ❌ 绑定 QQ 对应多个虚拟账号\n\n"
+                f"> 绑定 QQ `{requested}` 命中 {len(candidates)} 条生效记录，"
+                "无法确定要验证哪一个。\n"
+                f"> 候选虚拟账号：{externals}\n"
+                "> 请改用 `qbindverify <虚拟账号ID>` 重发。"
             )
         )
     if current is None or not current.canonical_user_id:
@@ -2364,49 +2391,73 @@ async def qbindverify_handler(event: MessageEvent, arg: Message = CommandArg()):
                 _personal_action_buttons(requested, include_unbind=False),
             )
         )
+    external_id = current.external_user_id
+    canonical_id = current.canonical_user_id
     if current.binding_status == PERSONAL_VERIFIED:
         await qbindverify.finish(
             _reply(
                 "### ℹ️ 该个人绑定已经是已验证状态\n\n"
-                f"> 已绑定 QQ：`{current.canonical_user_id}`\n"
+                f"> 外部账号：`{external_id}`\n"
+                f"> 绑定 QQ：`{canonical_id}`\n"
                 "> 无需重复验证。",
-                _personal_action_buttons(requested, include_unbind=False),
+                _personal_action_buttons(external_id, include_unbind=False),
             )
         )
     if current.binding_status != PERSONAL_DECLARED:
         await qbindverify.finish(
             _reply(
                 "### ❌ 当前个人绑定状态不可验证\n\n"
+                f"> 外部账号：`{external_id}`\n"
+                f"> 绑定 QQ：`{canonical_id}`\n"
                 f"> 当前状态：`{current.binding_status}`\n"
                 "> 该指令只把已声明的个人绑定推进为已验证。",
-                _personal_action_buttons(requested, include_unbind=False),
+                _personal_action_buttons(external_id, include_unbind=False),
             )
         )
     try:
         verified = approve_personal_binding(
             self_id=scope,
-            user_id=requested,
+            user_id=external_id,
             verified_by=operator,
             verification_source=_PERSONAL_VERIFY_SOURCE,
+            expected_version=current.version,
+        )
+    except BindingVersionConflictError:
+        await qbindverify.finish(
+            _reply(
+                "### ⚠️ 个人绑定在验证前已被修改\n\n"
+                f"> 外部账号：`{external_id}`\n"
+                "> 该记录在本次操作期间被重新声明或验证，本次未改动任何绑定。\n"
+                "> 请重新查询当前绑定后再试。",
+                _personal_action_buttons(external_id, include_unbind=False),
+            )
         )
     except QbindStorageError as error:
         logger.exception("superuser personal verification could not be saved")
         await qbindverify.finish(
             _reply(
                 f"### ❌ 个人绑定验证失败\n\n> {error}",
-                _personal_action_buttons(requested, include_unbind=False),
+                _personal_action_buttons(external_id, include_unbind=False),
             )
         )
     # Identities only: never log the bound canonical value or message bodies.
     logger.info(
-        "QBind personal binding verified by superuser: qq=%s source=%s",
-        requested,
+        "QBind personal binding verified by superuser: external=%s source=%s",
+        external_id,
         _PERSONAL_VERIFY_SOURCE,
     )
 
     notes: List[str] = []
     try:
-        await sync_verified_personal_mapping(scope, requested)
+        await sync_verified_personal_mapping(scope, external_id)
+    except BindingConflictError:
+        # A retry cannot fix a cross-Bot inconsistency; it needs reconciliation.
+        logger.exception(
+            "superuser personal verification succeeded but GSK personal mapping conflicts"
+        )
+        notes.append(
+            "GSK 跨 Bot 映射冲突，需人工对账；本地已验证状态已保留，远端映射未改动。"
+        )
     except Exception:
         # The local promotion is authoritative and must survive a remote
         # outage; GSK being down is an environment problem, not a failed order.
@@ -2429,7 +2480,7 @@ async def qbindverify_handler(event: MessageEvent, arg: Message = CommandArg()):
             )
         if group is not None and group.binding_status == GROUP_VERIFIED:
             try:
-                await sync_verified_pair(scope, requested, group_id)
+                await sync_verified_pair(scope, external_id, group_id)
             except Exception:
                 logger.exception(
                     "superuser personal verification succeeded but GSK pair sync failed"
@@ -2438,7 +2489,8 @@ async def qbindverify_handler(event: MessageEvent, arg: Message = CommandArg()):
 
     body = (
         "### ✅ 个人绑定已验证\n\n"
-        f"> 已验证 QQ：`{verified.canonical_user_id}`\n"
+        f"> 外部账号：`{verified.external_user_id}`\n"
+        f"> 绑定 QQ：`{verified.canonical_user_id}`\n"
         f"> 操作人：`{operator}`\n"
         "> 仅把已声明的个人绑定升为已验证；未改动绑定的 QQ 号，也不等同于本人邮箱认证。"
     )
@@ -2447,7 +2499,7 @@ async def qbindverify_handler(event: MessageEvent, arg: Message = CommandArg()):
     await qbindverify.finish(
         _reply(
             body,
-            _personal_action_buttons(requested, include_unbind=False)
+            _personal_action_buttons(external_id, include_unbind=False)
             + _group_status_buttons(),
         )
     )

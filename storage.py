@@ -66,6 +66,10 @@ class BindingConflictError(QbindStorageError):
     """Raised when a requested identity is already owned by another record."""
 
 
+class BindingVersionConflictError(QbindStorageError):
+    """Raised when a binding changed between the caller's read and its write."""
+
+
 class LegacyMigrationError(QbindStorageError):
     """Raised when the legacy JSON cannot be safely migrated."""
 
@@ -1196,6 +1200,7 @@ class QbindStore:
         verified_by: object,
         verification_source: str,
         operation_id: Optional[str] = None,
+        expected_version: Optional[int] = None,
     ) -> PersonalBinding:
         scope = _normalise(bot_scope, "bot_scope")
         user_id = _normalise(external_user_id, "external_user_id")
@@ -1212,6 +1217,12 @@ class QbindStore:
             current = self._personal_from_row(row)
             if current is None or not current.canonical_user_id:
                 raise QbindStorageError("no declared personal binding is available to verify")
+            # A caller that showed the record to a human passes the version it
+            # read; a concurrent re-declaration must not be promoted unseen.
+            if expected_version is not None and current.version != expected_version:
+                raise BindingVersionConflictError(
+                    "personal binding changed between read and verification"
+                )
             if current.binding_status == PERSONAL_VERIFIED:
                 return current
             if current.binding_status != PERSONAL_DECLARED:

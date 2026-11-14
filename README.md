@@ -23,7 +23,7 @@ QBind 是 Amia 插件生态唯一的个人/群组身份绑定边界。它负责�
 - `qbind <QQ号>`：创建个人声明并发送一次性确认请求。
 - `confirm_bind <请求令牌>`：确认本人请求；按钮会自动携带令牌，纯文本 `confirm_bind` 仍兼容当前用户的最新待确认请求。
 - `qbindcode <6位验证码>`：在邮箱模式下提交发送到该 QQ 邮箱的验证码，完成个人 `verified` 认证。
-- `qbindverify <QQ号>`：仅 Bot SUPERUSER；把该 QQ 已声明的个人绑定升为 `verified`（`verification_source=qbind:superuser`）。它只提升状态，不改动绑定的 QQ 号，也不等同于本人邮箱认证；已撤销或解绑中的记录会被拒绝。
+- `qbindverify <QQ号或虚拟账号ID>`：仅 Bot SUPERUSER；把某条已声明的个人绑定升为 `verified`（`verification_source=qbind:superuser`）。参数先按会话账号（`external_user_id`，即「虚拟账号 ID」）精确查找，未命中再按绑定的 canonical QQ 查询：恰好命中一条时验证该条（回执同时显示「外部账号」与「绑定 QQ」），命中多条时拒绝并列出候选虚拟账号，请改用虚拟账号 ID 重发。它只提升状态，不改动绑定的 QQ 号，也不等同于本人邮箱认证；已撤销或解绑中的记录会被拒绝。启用 SMTP 的部署里超管同样可用本指令跳过邮箱证明，来源记为 `qbind:superuser`。
 - `批量重同步用户映射`：SUPERUSER 命令；默认仅输出汇总预览，追加 `执行` 才会串行同步当前生效的 `declared`/`verified` 个人映射。
 - `cancel_bind <请求令牌>`：取消本人待确认请求。
 - `qunbind`：为当前 Bot 下自己的绑定创建解绑确认请求。解绑时会再次检查记录归属，命令中填入其他人的 QQ 号不会触发后端操作。
