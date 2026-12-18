@@ -1962,16 +1962,6 @@ async def _qgunbind_real_execute(*, scope: str, user_id: str, real_id: str) -> N
                 )
                 if outcome != rebind.RELEASE_CLEANED:
                     residual_count += 1
-            from . import _notify_membership_observer
-
-            await _notify_membership_observer(
-                {
-                    "operation": "revoke_group",
-                    "bot_scope": scope,
-                    "virtual_group_id": row.virtual_group_id,
-                    "real_group_id": row.real_group_id or revoked.real_group_id,
-                }
-            )
     except Exception as error:  # noqa: BLE001 - surfaced to the operator below
         logger.exception("qgunbind failed to revoke bindings by real group id")
         reason = " ".join(str(error).split())[:120] or type(error).__name__
@@ -2044,7 +2034,7 @@ async def qgunbind_handler(event: GroupMessageEvent, arg: Message = CommandArg()
     if token and not _token(token):
         detail = (
             "真实群号格式不正确，请输入 5-12 位非零开头的数字群号，"
-            "例如 `qgunbind 389876336`。"
+            "例如 `qgunbind <真实群号>`。"
             if value.isdigit()
             else "解绑令牌格式不正确，请使用原消息中的按钮。"
         )
@@ -2159,16 +2149,8 @@ async def qgunbind_handler(event: GroupMessageEvent, arg: Message = CommandArg()
                 _group_action_buttons(include_status=True, include_bind=True),
             )
         )
-    from . import _notify_membership_observer
-
-    await _notify_membership_observer(
-        {
-            "operation": "revoke_group",
-            "bot_scope": scope,
-            "virtual_group_id": group_id,
-            "real_group_id": current.real_group_id or revoked.real_group_id,
-        }
-    )
+    # 撤销后投影自然失效：成员关系读取始终 join 生效绑定行（storage 读侧过滤），
+    # 不再经插件内 observer 推送（零调用 seam 已删除）。
     remote_residue = False
     if current.remote_anchor:
         # 撤销链带远端清理（type=5 置零）；拒绝/未知不谎报。

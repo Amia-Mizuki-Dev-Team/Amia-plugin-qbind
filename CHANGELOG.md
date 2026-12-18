@@ -31,6 +31,27 @@ All notable changes to QBind are documented here.
 ### Fixed
 - 顶替/解绑/群确认的三类「收据与库态矛盾」缺陷修复：邮箱验证冲突遗留 declared 行（含顶替阻断后续再绑的问题）、群 `verified` 生效后同步失败却回「本地状态更新失败」、客户端把 fake 签名 TypeError 吞成网络错误（现只捕获 `httpx.TransportError`，其余异常上抛）。
 
+## [2026-12-19 修复轮]
+
+审查合成单（正确性 M-1/M-2/M-3+6 Minor、影响面 Major×2+黄批、完整性 F1-F7、验收红线）逐条处置：
+
+### Fixed
+- M-1 顶替幂等早退不再跳过旧行撤销：新行已是 `verified` 同值时，`transfer_verified_personal` 仍逐占用者置 `revoked`、写 `replacement_events` 与 `personal.replaced` 审计（消除「双 active 行 + 回执谎称已撤销」形态）。
+- M-2 顶替乐观锁：`execute_takeover` 把预检读到的新行版本透传 `expected_version`（行不存在时期望 0）；qunbind 链的本地撤销、共享锚守卫与远端清理并入 `_PERSONAL_MAPPING_WRITE_LOCK` 同一锁窗口，await 期间不再有接管/换绑插队。
+- M-3 共锚半态：`QBIND_GSK_ZERO_DELETE` 默认翻为**关**（与影响面 Major-2 同拆）；置零前经 `anchor_shared` 守卫，其他生效行共享同锚时跳过清理（顶替链记 `deferred:shared_anchor`、解绑链回「共享未清理」诚实文案）；对账报告新增「共锚半态」桶（列出共享锚行组+分锚建议），「对账 执行」对共享残留只跳过不误删。
+- 批量重同步回执把「gsk_sync_state 台账匹配」从成功改为单列计数（`台账已记跳过 N 条`）——ledger 匹配不等于远端已核对。
+- m-2 政策③关闭时同步失败回执不再谎报「本地验证已通过」，改「本地已记录，远端同步失败待重试」。
+- m-4 顶替冲突回退时远端复位失败的独立上报口径：`TakeoverCompensationError` → 回执「接管已中止、本地已回滚，远端可能有残留，请跑对账」，不再复用「本次没有改动任何数据」。
+- m-5 `cancel_confirmation` 校验 rowcount：no-op 取消不再伪造 `group.request_superseded` 审计。
+- 验收红线：`qgunbind` 格式错误提示中的 9 位示例群号改占位形态 `qgunbind <真实群号>`。
+
+### Changed
+- m-1 env 布尔旗标单点收敛：`gensokyo.py` 的 `_env_flag` 删除，两个 transport 开关改经 `config.gsk_zero_delete()/gsk_force_unbind()`（默认关/关）单点声明（SPEC-3.11）。
+- m-3 死面清理：`release_remote` 删旧 fake 回退分支（测试替身改为对齐真实客户端接口补 `unbind_mapping`）、`classify_exists` 删未被生产使用的 `sync_state_matches` 参数。
+- m-6 锁契约注释与实际调用面对齐（finalize/解绑/对账执行三处均持 `_PERSONAL_MAPPING_WRITE_LOCK`）。
+- E：qunbind 回执按清理结果分五档「文案=动作」（已清除/无远端记录/开关未启用/共锚未动/被拒待补清），旧「远端映射正在清理」空话口径删除；`set_membership_observer` 零调用推送 seam 删除（含 `__all__` 导出与全部调用点，关系投影消费方改走服务端内部 API 拉取）。
+- F：docs/spec-exceptions.md SPEC-3.3 数字改实测口径（rebind.py 517 行、`_finalize` 136/`qbindcode` 245 行，声明「拆分已完成」的不实表述删除）；C-04/C-13 文案标记补到对应卡片；compatibility.yml 证据清单刷新（新测试文件、type=5 置零/18/19 的默认关与待活体边界）；qbind 组命令块补「17 项红测处置对照」说明。
+
 ## [2026-11-14]
 
 ### Added

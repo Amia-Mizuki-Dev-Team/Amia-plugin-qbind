@@ -4,9 +4,12 @@ gensokyo:
   baseline_commit: "edcab1534ccf13fb45df5e729a60ed4669ec50c2"
   verification:
     status: PARTIAL_PASS
-    evidence: ["tests/test_qbind.py", "tests/test_group.py", "tests/test_acceptance_matrix.py", "tests/test_gensokyo_group.py", "_reference/Gensokyo-NewQQ/server/getIDHandler.go"]
+    evidence: ["tests/test_qbind.py", "tests/test_group.py", "tests/test_acceptance_matrix.py", "tests/test_gensokyo_group.py", "tests/test_email.py", "tests/test_personal_takeover.py", "tests/test_phase2_flows.py", "tests/test_sync_cache.py", "tests/test_batch_mapping.py", "tests/test_qgunbind_real.py", "_reference/Gensokyo-NewQQ/server/getIDHandler.go"]
     boundaries:
-      type5_semantics: "STATIC_CONFIRMED_AS_IDMAP_UPDATE_NOT_OWNERSHIP_PROOF"
+      type5_semantics: "STATIC_CONFIRMED_AS_IDMAP_ROW_MOVE_NOT_OWNERSHIP_PROOF"
+      type5_zero_delete: "STATIC_CONFIRMED_RUST_ONLY_PRODUCTION_NOT_VERIFIED_DEFAULT_DISABLED_VIA_QBIND_GSK_ZERO_DELETE"
+      type18_force_unbind: "STATIC_CONFIRMED_RUST_ONLY_DEFAULT_DISABLED_VIA_QBIND_GSK_FORCE_UNBIND"
+      type19_snapshot: "STATIC_CONFIRMED_DUAL_EMPTY_SHAPE_NULL_VS_LIST_LIVE_SHAPE_NOT_VERIFIED"
       type11_group_user_lookup: "STATIC_CONFIRMED_AND_LOCALLY_ADAPTER_TESTED"
       group_type5_reuse: "IMPLEMENTED_LOCAL_ONLY"
       production_backend: "NOT_VERIFIED"
@@ -23,10 +26,11 @@ gensokyo:
   automated_tested: PASS
   local_acceptance_matrix:
     status: PASS
-    evidence: ["tests/test_acceptance_matrix.py"]
-    coverage: ["10.1 personal binding", "10.2 group binding", "10.3 cross-group identity isolation", "Gensokyo type=11 group/user pair verifier", "personal+group pre-use access gate"]
+    evidence: ["tests/test_acceptance_matrix.py", "tests/test_personal_takeover.py", "tests/test_phase2_flows.py"]
+    coverage: ["10.1 personal binding", "10.2 group binding", "10.3 cross-group identity isolation", "Gensokyo type=11 group/user pair verifier", "personal+group pre-use access gate", "phase2 two-step bind + mailbox takeover audit chain", "remote row-anchor migration/lazy probe", "reconcile double-step + shared-anchor guard", "group operator permission matrix incl. qgcancel delegation"]
   live_tested: NOT_RUN
   known_issues:
     - "The cached local Gensokyo source is not proof of the currently deployed Release015 or production binary."
     - "Normal QGroupBind uses type=5 and exposes a successful mapping as declared; the optional type=11 verifier, deployed semantics and real QQ group ownership evidence remain NOT_VERIFIED until a trusted or email review is connected."
     - "A real QQ group and hardware/adapter acceptance test is still required before release."
+    - "type=5 zero-delete (2026-08+ server semantics) and type=18/19 live behaviour are switch-gated off/UNVERIFIED against the production binary; run one live single-row zero test before enabling QBIND_GSK_ZERO_DELETE / QBIND_GSK_FORCE_UNBIND."

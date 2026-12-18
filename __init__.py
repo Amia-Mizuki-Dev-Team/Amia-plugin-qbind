@@ -18,7 +18,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlencode
 
 from nonebot import get_driver, on_command, on_message, require
@@ -252,9 +252,6 @@ _email_service = QbindEmailService()
 # writes use SQLite and never append to this mapping.
 _binds: Dict[str, str] = {}
 _pending_binds: Dict[str, Dict[str, Any]] = {}
-_membership_observer: Optional[
-    Callable[[dict[str, object]], Awaitable[None]]
-] = None
 
 
 def _load_binds() -> None:
@@ -311,35 +308,6 @@ def get_store() -> QbindStore:
     if _store is None:
         raise QbindStorageError(str(_storage_error or "QBind storage is unavailable"))
     return _store
-
-
-def set_membership_observer(
-    observer: Optional[Callable[[dict[str, object]], Awaitable[None]]],
-) -> None:
-    """Install an optional sink for verified user/group relationship changes.
-
-    QBind remains the source of truth and does not know about the downstream
-    Amia-Sync service.  The observer is an integration seam: failures are
-    isolated and never turn a successful local binding into a fake failure.
-    """
-
-    if observer is not None and not callable(observer):
-        raise TypeError("membership observer must be callable or None")
-    global _membership_observer
-    _membership_observer = observer
-
-
-async def _notify_membership_observer(change: dict[str, object]) -> None:
-    observer = _membership_observer
-    if observer is None:
-        return
-    try:
-        await observer(dict(change))
-    except Exception:
-        # The local QBind transaction has already succeeded.  Downstream
-        # synchronisation is best effort and can be retried by the next
-        # explicit Bot command without hiding the real binding result.
-        logger.warning("QBind membership observer failed", exc_info=True)
 
 
 def set_email_service(service: QbindEmailService) -> None:
@@ -565,22 +533,6 @@ def get_user_groups(
     return get_store().get_user_groups(str(self_id), str(user_id), limit=limit)
 
 
-def _membership_change(membership: GroupUserMembership) -> dict[str, object]:
-    return {
-        "operation": "upsert",
-        "bot_scope": membership.bot_scope,
-        "virtual_group_id": membership.virtual_group_id,
-        "real_group_id": membership.real_group_id,
-        "group_name": membership.group_name,
-        "virtual_user_id": membership.virtual_user_id,
-        "real_user_id": membership.real_user_id,
-        "membership_status": membership.membership_status,
-        "source": membership.source,
-        "first_seen_at": membership.first_seen_at,
-        "last_seen_at": membership.last_seen_at,
-    }
-
-
 async def _publish_verified_membership(
     *,
     self_id: object,
@@ -589,16 +541,15 @@ async def _publish_verified_membership(
     group_name: Optional[object] = None,
     source: str = "qbind.command_gate",
 ) -> Optional[GroupUserMembership]:
-    membership = record_verified_membership(
+    # 关系投影只落本仓 SQLite；下游（Amia-Sync Server）经内部 API 拉取，
+    # 不再有插件内注册的第二推送缝（影响面评审 #5：零调用 seam 删除）。
+    return record_verified_membership(
         self_id=self_id,
         group_id=group_id,
         user_id=user_id,
         group_name=group_name,
         source=source,
     )
-    if membership is not None:
-        await _notify_membership_observer(_membership_change(membership))
-    return membership
 
 
 def is_bound(
@@ -1220,11 +1171,8 @@ def _request_message(request: ConfirmationRequest) -> str:
             "发 `qbindcode <6位验证码>` 完成验证，验证后自动可用。"
         )
     if request.result_code == "unbound":
-        # C-01：解绑回执统一口径；远端清理的实际结果由解绑执行器补话。
-        return (
-            "✅ 本地解绑已完成。远端映射正在清理；如需核对，"
-            "管理员可执行：批量重同步用户映射 对账"
-        )
+        # C-01 改口径（文案=动作）：重放旧请求时不声称「正在清理」。
+        return "✅ 本地已撤销；远端映射请跑『批量重同步用户映射 对账』清理"
     if request.result_code == "operator_canceled":
         # C-19：被代撤者再次触达同一请求时的被动感知。
         return (
@@ -1255,10 +1203,22 @@ def _request_message(request: ConfirmationRequest) -> str:
 _PERSONAL_MAPPING_CONFLICT = "personal mapping conflicts with active bindings"
 _PERSONAL_MAPPING_WRITE_LOCK = asyncio.Lock()
 
-# 设计 §3.10 对照表回执常量（C-01/C-02）：解绑执行链在多处返回同一口径。
+# 设计 §3.10 回执常量（C-01/C-02 族）：解绑执行链按清理结果分文案——
+# 「文案=动作」，未实际调用远端的分支不得写「正在清理」（影响面评审 #3）。
 C_UNBOUND_CLEAN = (
-    "✅ 本地解绑已完成。远端映射正在清理；"
+    "✅ 本地解绑已完成，远端映射已清除；"
     "如需核对，管理员可执行：批量重同步用户映射 对账"
+)
+C_UNBOUND_NO_REMOTE = (
+    "✅ 本地解绑已完成（该绑定未留有远端映射记录，无需清理），历史审计已保留。"
+)
+C_UNBOUND_DEFERRED = (
+    "✅ 本地解绑已完成；远端映射未清理（置零清理开关未启用，服务端版本确认后再开）。"
+    "管理员可执行：批量重同步用户映射 对账 核对。"
+)
+C_UNBOUND_SHARED = (
+    "✅ 本地解绑已完成；远端映射仍与其他生效身份共享同一锚，为避免误删共有人映射"
+    "本次未清理。请 Bot 管理员执行：批量重同步用户映射 对账 核对。"
 )
 C_UNBOUND_RESIDUAL = (
     "⚠️ 本地已解绑，但远端映射暂未清除（远端服务拒绝了本次清理）。"
@@ -1815,6 +1775,7 @@ async def bind_handler(
                     )
                 await bind.finish(
                     _reply(
+                        # C-04：重发码卡片口径。
                         "### 📩 新验证码已发到绑定 QQ 的邮箱\n\n"
                         f"> 收件邮箱：`{_masked_for_display(masked)}`\n"
                         "> 收到后发 `qbindcode <6位验证码>` 即可；10 分钟内有效。",
@@ -1931,6 +1892,7 @@ async def bind_handler(
     await bind.finish(
         _reply(
             (
+                # C-13：占用场景的接管确认卡（按钮动词开头）。
                 "### ⚠️ 该 QQ 已绑在另一身份上\n\n"
                 f"> 待接管 QQ：`{candidate}`\n\n"
                 "> 确认后进入邮箱验证：验证码发到该 QQ 的邮箱，"
@@ -2300,16 +2262,34 @@ async def handle_personal_mapping_resync(
         )
     unique_pairs = list(pairs_by_remote_op.values())
     skipped = len(eligible_records) - len(unique_pairs)
-    succeeded = failed = 0
+    succeeded = failed = ledger_skipped = 0
     for scope, virtual_user_id in unique_pairs:
         try:
+            # M-3：台账（gsk_sync_state）已匹配的行走 sync 内部 fast-path 时并不
+            # 校验远端真实状态——不能计「成功」；此处显式分列计数与原因。
+            record = get_store().get_personal(scope, virtual_user_id)
+            state = (
+                get_store().get_gsk_sync(scope, virtual_user_id, MAPPING_PERSONAL)
+                if record is not None
+                else None
+            )
+            if (
+                record is not None
+                and state is not None
+                and state.canonical_id == record.canonical_user_id
+                and state.local_version == record.version
+            ):
+                ledger_skipped += 1
+                continue
             await sync_verified_personal_mapping(scope, virtual_user_id)
             succeeded += 1
         except Exception:
             failed += 1
             logger.error("Batch personal mapping resync record failed")
     await matcher.finish(
-        f"批量重同步完成：成功 {succeeded} 条，失败 {failed} 条，重复跳过 {skipped} 条。"
+        f"批量重同步完成：成功 {succeeded} 条，失败 {failed} 条，"
+        f"重复跳过 {skipped} 条，台账已记跳过 {ledger_skipped} 条"
+        "（ledger 匹配即未再探远端；需强制重写请先跑『对账』）。"
         + ("失败项未自动重试，请管理员评估后再决定。" if failed else "")
     )
 
@@ -2335,10 +2315,11 @@ async def _handle_reconciliation(matcher: Matcher, *, execute: bool) -> None:
     lines = [
         "映射对账："
         f"一致 {report['consistent']} 条；锚点漂移 {len(report['drift'])} 条；"
-        f"远端残留 {len(report['residual'])} 条；待探测 {len(report['missing'])} 条。"
+        f"远端残留 {len(report['residual'])} 条；待探测 {len(report['missing'])} 条；"
+        f"共锚半态 {len(report['shared_anchor'])} 组。"
         f"（快照条目 {report['snapshot_total']}）"
     ]
-    for bucket in ("drift", "missing"):
+    for bucket in ("shared_anchor", "drift", "missing"):
         for line in report[bucket][:5]:
             lines.append(f"- {line}")
     residual = report["residual"]
@@ -2349,24 +2330,33 @@ async def _handle_reconciliation(matcher: Matcher, *, execute: bool) -> None:
             )
         lines.append("如需补清残留：批量重同步用户映射 对账 执行。")
         await matcher.finish("\n".join(lines))
-    cleared = refused = 0
-    for item in residual:
-        outcome = await rebind.release_remote(client, anchor=item["anchor"])
-        result_code = "cleared" if outcome == rebind.RELEASE_CLEANED else outcome
-        cleared += 1 if outcome == rebind.RELEASE_CLEANED else 0
-        refused += 0 if outcome == rebind.RELEASE_CLEANED else 1
-        try:
-            get_store().record_reconcile_action(
-                bot_scope=str(item.get("bot_scope") or "reconcile"),
-                external_id=str(item.get("external_user_id") or item["anchor"]),
-                canonical_id=str(item["anchor"]),
-                result_code=result_code,
-            )
-        except QbindStorageError:
-            logger.warning("reason_code=reconcile_audit_failed")
-    await matcher.finish(
-        f"对账执行完成：补清 {cleared} 条，未清 {refused} 条；结果已写入审计日志。"
-    )
+    cleared = refused = shared_skipped = 0
+    async with _PERSONAL_MAPPING_WRITE_LOCK:
+        # m-6：对账执行的置零与顶替/解绑链同一把写锁，杜绝清理中被人接管。
+        for item in residual:
+            if item.get("shared"):
+                # M-3：锚仍被生效行共享，执行拍跳过而不是误删。
+                shared_skipped += 1
+                continue
+            outcome = await rebind.release_remote(client, anchor=item["anchor"])
+            result_code = "cleared" if outcome == rebind.RELEASE_CLEANED else outcome
+            cleared += 1 if outcome == rebind.RELEASE_CLEANED else 0
+            refused += 0 if outcome == rebind.RELEASE_CLEANED else 1
+            try:
+                get_store().record_reconcile_action(
+                    bot_scope=str(item.get("bot_scope") or "reconcile"),
+                    external_id=str(item.get("external_user_id") or item["anchor"]),
+                    canonical_id=str(item["anchor"]),
+                    result_code=result_code,
+                )
+            except QbindStorageError:
+                logger.warning("reason_code=reconcile_audit_failed")
+    summary = f"对账执行完成：补清 {cleared} 条，未清 {refused} 条"
+    if shared_skipped:
+        summary += f"，共锚跳过 {shared_skipped} 条（先分锚再清）"
+    if refused:
+        summary += "；未清含置零开关未开/服务端拒绝，见审计 personal.reconciled"
+    await matcher.finish(summary + "；结果已写入审计日志。")
 
 
 qbind_audit = on_command(
@@ -2522,6 +2512,11 @@ async def _finalize_personal_email_binding(
                     operation_id=challenge_id,
                     takers=plan.takers,
                     sync_write=lambda: _sync_personal_locked_now(scope, user_id),
+                    # M-2：把预检读到的新行版本透传给 transfer 做乐观锁；
+                    # 行不存在时传 0，任何在 await 窗口内出现/改动的行都判为冲突。
+                    expected_version=(
+                        current.version if current is not None else 0
+                    ),
                 )
                 if result.kind == "remote_refused":
                     raise _TakeoverRemoteRefusedError(
@@ -2530,6 +2525,8 @@ async def _finalize_personal_email_binding(
                 outcome = (
                     "takeover_sync_pending"
                     if result.kind == "sync_pending"
+                    else "takeover_deferred"
+                    if result.reason_code == "remote_deferred"
                     else "takeover"
                 )
                 return result.binding, outcome
@@ -2751,6 +2748,18 @@ async def qbindcode_handler(
                 _personal_action_buttons(user_id, include_unbind=False),
             )
         )
+    except rebind.TakeoverCompensationError:
+        # m-4：本地事务已回滚，但远端复位未全部成功——禁用「没有改动任何数据」口径。
+        logger.error("Takeover compensation restore failed; reconciliation required")
+        await qbindcode.finish(
+            _reply(
+                "### ⚠️ 本次接管已中止，本地状态已回滚\n\n"
+                "> 但远端映射的复位尝试未全部成功，可能存在待核对的残留。"
+                "请 Bot 管理员执行：批量重同步用户映射 对账；"
+                "本验证码已失效，处理完成后重新发起 `qbind`。",
+                _personal_action_buttons(user_id, include_unbind=False),
+            )
+        )
     except BindingConflictError:
         # C-06：不再直吐内部枚举，给出可执行的下一步。
         logger.exception("QQ email verification hit a personal mapping conflict")
@@ -2772,13 +2781,24 @@ async def qbindcode_handler(
             )
         )
     except GensokyoMappingError:
-        # C-08：政策③保留本地 verified，可重试。
         logger.error("Personal mapping sync after email verification failed")
-        await qbindcode.finish(
-            _reply(
+        if config.sync_failure_keeps_verified():
+            # C-08：政策③保留本地 verified，可重试。
+            failure_receipt = (
                 "### ⚠️ 本地验证已通过（绑定已可用）\n\n"
                 "> 远端映射同步失败，稍后自动重试；"
-                "管理员也可执行：批量重同步用户映射。",
+                "管理员也可执行：批量重同步用户映射。"
+            )
+        else:
+            # m-2：政策③关闭时本次已回滚——不得谎报「本地已验证」。
+            failure_receipt = (
+                "### ⚠️ 本地已记录，远端同步失败待重试\n\n"
+                "> 本次绑定未报告为成功（当前部署为同步失败不保留已验证状态）；"
+                "可稍后重发 `qbindcode`，持续失败请联系 Bot 管理员。"
+            )
+        await qbindcode.finish(
+            _reply(
+                failure_receipt,
                 _personal_action_buttons(user_id),
             )
         )
@@ -2792,14 +2812,21 @@ async def qbindcode_handler(
                 _personal_action_buttons(user_id, include_unbind=False),
             )
         )
-    if outcome in {"takeover", "takeover_sync_pending"}:
+    if outcome in {"takeover", "takeover_sync_pending", "takeover_deferred"}:
         # C-09：顶替成功回执（掩码 + 审计声明）；远端未完成时补 C-02 尾句。
-        takeover_tail = (
-            "\n> ⚠️ 远端映射暂未同步完成，不影响新绑定；"
-            "管理员可用『批量重同步用户映射 对账』补清。"
-            if outcome == "takeover_sync_pending"
-            else ""
-        )
+        if outcome == "takeover_sync_pending":
+            takeover_tail = (
+                "\n> ⚠️ 远端映射暂未同步完成，不影响新绑定；"
+                "管理员可用『批量重同步用户映射 对账』补清。"
+            )
+        elif outcome == "takeover_deferred":
+            takeover_tail = (
+                "\n> ⚠️ 旧身份的远端残留本次未自动清理"
+                "（共享锚或置零开关未开），不影响新绑定；"
+                "管理员可用『批量重同步用户映射 对账』处理。"
+            )
+        else:
+            takeover_tail = ""
         await qbindcode.finish(
             _reply(
                 "### ✅ 转移完成\n\n"
@@ -3114,34 +3141,36 @@ async def _execute_personal_unbind(
         return _request_message(failed or request)
 
     try:
-        store = get_store()
-        store.complete_personal_unbind(
-            bot_scope=scope,
-            external_user_id=user_id,
-            operation_id=request.request_id,
-        )
-        # 解绑链追加远端清理一步（T7）：按行锚置零；拒绝/未知走诚实降级文案。
-        anchor = current.remote_anchor
-        if anchor is None:
-            state = store.get_gsk_sync(scope, user_id, MAPPING_PERSONAL)
-            if state is not None and state.canonical_id == current.canonical_user_id:
-                anchor = state.canonical_id
-        await _notify_membership_observer(
-            {
-                "operation": "revoke_user",
-                "bot_scope": scope,
-                "virtual_user_id": user_id,
-                "real_user_id": current.canonical_user_id,
-            }
-        )
-        if anchor is None:
+        # M-2：本地撤销、共享锚守卫、远端清理与请求收口放在与顶替链同一把
+        # 写锁窗口内——release_remote 的 await 期间不再有接管/换绑插队改行。
+        async with _PERSONAL_MAPPING_WRITE_LOCK:
+            store = get_store()
+            record = store.get_personal(scope, user_id)
+            if record is None or record.binding_status == PERSONAL_REVOKED:
+                anchor = current.remote_anchor
+            else:
+                anchor = record.remote_anchor
+            store.complete_personal_unbind(
+                bot_scope=scope,
+                external_user_id=user_id,
+                operation_id=request.request_id,
+            )
+            if anchor is None:
+                state = store.get_gsk_sync(scope, user_id, MAPPING_PERSONAL)
+                if state is not None and state.canonical_id == current.canonical_user_id:
+                    anchor = state.canonical_id
+            shared = anchor is not None and rebind.anchor_shared(
+                store, anchor=anchor, exclude_external_ids=(user_id,)
+            )
+            if anchor is None:
+                # 从未同步过远端：没有可清理的映射（E：文案=动作，不说空话）。
+                outcome = "none"
+            elif shared:
+                # M-3：锚仍被其他生效行共享，置零会清掉共有人映射——不动远端。
+                outcome = "shared"
+            else:
+                outcome = await rebind.release_remote(_mapping_client, anchor=anchor)
             store.complete_confirmation(request.request_id, result_code="unbound")
-            return C_UNBOUND_CLEAN
-        outcome = await rebind.release_remote(_mapping_client, anchor=anchor)
-        store.complete_confirmation(request.request_id, result_code="unbound")
-        if outcome == rebind.RELEASE_CLEANED:
-            return C_UNBOUND_CLEAN
-        return C_UNBOUND_RESIDUAL
     except QbindStorageError as error:
         logger.exception("QBind local unbind completed but request finalization failed")
         failed = get_store().complete_confirmation(
@@ -3151,6 +3180,16 @@ async def _execute_personal_unbind(
             error=str(error),
         )
         return _request_message(failed or request)
+    if outcome == rebind.RELEASE_CLEANED:
+        return C_UNBOUND_CLEAN
+    if outcome == rebind.RELEASE_DISABLED:
+        # 开关未开（GSK 版本未确认，默认态）：不谎称「正在清理」。
+        return C_UNBOUND_DEFERRED
+    if outcome == "shared":
+        return C_UNBOUND_SHARED
+    if outcome == "none":
+        return C_UNBOUND_NO_REMOTE
+    return C_UNBOUND_RESIDUAL
 
 
 @unbind.handle()
@@ -3401,7 +3440,6 @@ __all__ = [
     "resolve_group_identity",
     "set_group_verifier",
     "set_group_mapping_client",
-    "set_membership_observer",
     "set_mapping_client",
     "storage_health",
 ]

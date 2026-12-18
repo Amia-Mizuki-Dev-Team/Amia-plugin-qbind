@@ -9,6 +9,12 @@ from __future__ import annotations
 import os
 
 
+def env_flag(name: str, default: bool) -> bool:
+    """布尔环境旗标单点实现（m-1：gensokyo/mail 不再各自复制）。"""
+
+    return _flag(name, default)
+
+
 def _flag(name: str, default: bool) -> bool:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
@@ -73,8 +79,29 @@ def help_image_enabled() -> bool:
     return _flag("QBIND_HELP_IMAGE", False)
 
 
+def gsk_zero_delete() -> bool:
+    """transport 开关：type=5 newRowValue=0 整行删除。
+
+    默认 **关**（M-3/影响面 Major-2）：GSK 部署版本未活体确认前，老版 Go
+    可能把 0 当合法值写出孤儿行；经「单行置零实机验证通过」后再开。
+    开启后 qunbind/顶替/对账执行的远端清理才会真正发置零请求。
+    """
+
+    return _flag("QBIND_GSK_ZERO_DELETE", False)
+
+
+def gsk_force_unbind() -> bool:
+    """transport 开关：type=18 按身份整族清除。默认关——破坏面大于置零，
+    需确认部署为现行 Rust 后端（12 号黑板 Gaps 1）后手工开启。"""
+
+    return _flag("QBIND_GSK_FORCE_UNBIND", False)
+
+
 __all__ = [
     "batch_resync_eligibility",
+    "env_flag",
+    "gsk_force_unbind",
+    "gsk_zero_delete",
     "group_cancel_delegation",
     "help_image_enabled",
     "sync_failure_keeps_verified",

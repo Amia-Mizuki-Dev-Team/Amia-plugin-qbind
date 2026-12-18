@@ -80,6 +80,9 @@ class FakeMapping:
     async def clear_personal_mapping(self, virtual_user_id):
         self.personal_clear_calls.append(str(virtual_user_id))
 
+    async def unbind_mapping(self, row_anchor):
+        self.personal_clear_calls.append(str(row_anchor))
+
     async def set_group_mapping(self, virtual_group_id, real_group_id):
         return None
 
@@ -321,10 +324,10 @@ class TestVerifiedOwnerTakeover(TakeoverBase):
         self.confirm()
 
         class RefusingMapping(FakeMapping):
-            async def clear_personal_mapping(self, virtual_user_id):
+            async def unbind_mapping(self, row_anchor):
                 from src.plugins.qbind.gensokyo import GensokyoMappingError
 
-                self.personal_clear_calls.append(str(virtual_user_id))
+                self.personal_clear_calls.append(str(row_anchor))
                 raise GensokyoMappingError("server refused", retryable=False)
 
         refusing = RefusingMapping()
@@ -399,6 +402,88 @@ class TestLocalDeclarationModeTakeover(TakeoverBase):
         self.assertEqual(self.pending_challenge_count(), 0)
         self.assertEqual(self.personal_row_count(), before)
         self.assertIsNone(qbind.get_store().get_personal(SCOPE, INTRUDER))
+
+
+class TestIdempotentTransferAndOptimisticLock(TakeoverBase):
+    """M-1/M-2 存储层回归：早退路径必须撤销、乐观锁必须拦截陈旧接管。"""
+
+    def test_transfer_early_path_still_revokes_takers_and_audits(self):
+        store = qbind.get_store()
+        store.declare_personal(
+            bot_scope=SCOPE,
+            external_user_id=INTRUDER,
+            canonical_user_id=QQ,
+            bound_by_user_id=INTRUDER,
+            verification_source="qbind:qq_email",
+        )
+        store.verify_personal(
+            bot_scope=SCOPE,
+            external_user_id=INTRUDER,
+            verified_by=INTRUDER,
+            verification_source="qbind:qq_email",
+        )
+        # 合法共存形态：唯一索引只约束 declared/unbind_pending。
+        store.declare_personal(
+            bot_scope=SCOPE,
+            external_user_id=OWNER,
+            canonical_user_id=QQ,
+            bound_by_user_id=OWNER,
+            verification_source="test:seed",
+            allow_verified_canonical_reuse=True,
+        )
+
+        binding = store.transfer_verified_personal(
+            bot_scope=SCOPE,
+            new_external_user_id=INTRUDER,
+            old_holders=((OWNER, "none"),),
+            canonical_user_id=QQ,
+            email_challenge_id="challenge-m1",
+            actor_user_id=INTRUDER,
+            verification_source="qbind:qq_email",
+            operation_id="op-m1",
+        )
+
+        self.assertEqual(binding.binding_status, "verified")
+        self.assertEqual(
+            store.get_personal(SCOPE, OWNER).binding_status, "revoked"
+        )
+        events = store.get_replacement_events(bot_scope=SCOPE, canonical_user_id=QQ)
+        self.assertEqual([e.old_external_user_id for e in events], [OWNER])
+        self.assertEqual(events[0].remote_action, "none")
+
+    def test_stale_expected_version_aborts_transfer(self):
+        from src.plugins.qbind.storage import BindingConflictError
+
+        store = qbind.get_store()
+        self.seed_owner()
+        store.declare_personal(
+            bot_scope=SCOPE,
+            external_user_id=INTRUDER,
+            canonical_user_id="7654321",
+            bound_by_user_id=INTRUDER,
+            verification_source="test:other",
+        )
+
+        with self.assertRaises(BindingConflictError):
+            store.transfer_verified_personal(
+                bot_scope=SCOPE,
+                new_external_user_id=INTRUDER,
+                old_holders=((OWNER, "cleared"),),
+                canonical_user_id=QQ,
+                email_challenge_id="challenge-m2",
+                actor_user_id=INTRUDER,
+                verification_source="qbind:qq_email",
+                operation_id="op-m2",
+                # await 窗口内新行已被别人声明（version=1≠0）→ 冲突放弃。
+                expected_version=0,
+            )
+        self.assertEqual(
+            store.get_personal(SCOPE, OWNER).binding_status, "verified"
+        )
+        self.assertEqual(
+            store.get_replacement_events(bot_scope=SCOPE, canonical_user_id=QQ),
+            [],
+        )
 
 
 class TestMaskedDisplay(unittest.TestCase):

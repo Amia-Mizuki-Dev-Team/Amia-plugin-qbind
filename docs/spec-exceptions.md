@@ -7,8 +7,8 @@
 
 - 条款编号：SPEC-3.3
 - 影响角色：维护者、代码评审代理
-- 偏离内容：存量 `__init__.py`（约 3300 行）与 `storage.py`（约 3900 行）超限。本期只把重构路径上的函数收敛（bind/confirm/_finalize/qbindcode ≤ 目标行数、编排逻辑迁入 `rebind.py` ≤300 行），未整体拆包。
-- 收敛触发条件：下一次涉及这两个文件 500 行以上改动的功能批次，或 2027-Q1 前，按 SPEC-3.2 目录形态拆分 api/services。
+- 偏离内容（2026-12-19 实测）：`__init__.py` 3436 行、`storage.py` 4077 行、`group.py` 2205 行、`rebind.py` 517 行，均超 400 行预算；重构路径上的函数也未全部收敛到 60 行（实测 `_finalize_personal_email_binding` 136 行、`qbindcode_handler` 245 行、`execute_takeover` 124 行、`_confirm_group_bind` 287 行）。本期实际完成的是：编排逻辑（顶替/清理/对账）从呈现层拆出独立 `rebind.py` 模块、存储原语下沉单事务，未做整体拆包。
+- 收敛触发条件：下一次涉及这两个文件 500 行以上改动的功能批次，或 2027-Q1 前，按 SPEC-3.2 目录形态拆分 api/services，并将上述命名函数拆到 ≤60 行。
 - owner：qbind 维护组
 - 状态：open
 - 复查日期：2027-01-31

@@ -167,6 +167,25 @@ class TestPersonalMappingBatch(AcceptanceBase):
         self.assertIn("成功 1 条", result)
         self.assertEqual(self.spy.group_calls, [])
 
+    def test_ledger_match_is_skipped_not_reported_as_success(self):
+        # M-3：gsk_sync_state 台账匹配不等于远端已核对——单列计数，不计成功。
+        self.add("bot-a", "ledger-virtual", "ledger-qq", verified=True)
+        store = qbind.get_store()
+        record = store.get_personal("bot-a", "ledger-virtual")
+        store.record_gsk_sync(
+            bot_scope="bot-a",
+            external_id="ledger-virtual",
+            mapping_kind="personal",
+            canonical_id="ledger-qq",
+            local_version=record.version,
+        )
+
+        result = self.invoke("执行")
+
+        self.assertIn("台账已记跳过 1 条", result)
+        self.assertIn("成功 0 条", result)
+        self.assertEqual(self.spy.calls, [])
+
     def test_failure_aggregates_without_leaking_identifiers_or_exception(self):
         secret_virtual, secret_qq, secret_error = "secret-virtual-921", "secret-qq-842", "secret-backend-error"
         self.add("bot-a", secret_virtual, secret_qq, verified=True)

@@ -1,8 +1,11 @@
 """顶替/远端清理/对账编排层（设计 §2.1：命令层→编排层→存储网关/适配层）。
 
 CQS：``plan_takeover`` 是纯查询（无副作用，返回 TakeoverPlan DTO）；
-``execute_takeover`` 是命令序列，显式声明每步补偿。所有函数必须在
-``_PERSONAL_MAPPING_WRITE_LOCK``（__init__.py）内调用，本模块不自持锁。
+``execute_takeover`` 是命令序列，显式声明每步补偿。锁契约（m-6）：
+``execute_takeover``/``release_remote`` 的调用方（finalize 接管链、qunbind
+解绑链、对账执行拍）都持 ``_PERSONAL_MAPPING_WRITE_LOCK``（__init__.py），
+远端 await 与本地落库在同一锁窗口内，杜绝接管/解绑互相插队；
+``plan_takeover``/``build_reconcile_report`` 为纯读，无此约束。
 """
 
 from __future__ import annotations
@@ -35,12 +38,24 @@ TAKEOVER_BLOCKED = "takeover_blocked"
 RELEASE_CLEANED = "cleaned"
 RELEASE_REFUSED = "refused"
 RELEASE_UNKNOWN = "unknown"
+RELEASE_DISABLED = "disabled"
 
 # ExistsError 判别（设计 §3.5 四类 reason_code）。
 EXISTS_REPLAY_RECLAIMED = "replay_reclaimed"
 EXISTS_ALREADY_SYNCED = "already_synced"
 EXISTS_TARGET_HELD = "target_held_by_other"
 EXISTS_ANCHOR_MISSING = "anchor_missing"
+
+
+class TakeoverCompensationError(RuntimeError):
+    """m-4：transfer 冲突回退时远端复位也失败——本地已回滚但远端被部分清理。
+
+    回执必须给「跑对账」入口，禁止再用「本次没有改动任何数据」口径。
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -116,20 +131,24 @@ async def release_remote(
     anchor: Optional[str],
     kind: str = MAPPING_PERSONAL,
 ) -> str:
-    """按当前行锚把远端 type=5 行置零。返回三态（设计 §3.4）。"""
+    """按当前行锚把远端 type=5 行置零。返回四态（设计 §3.4 + M-3 守卫）。
+
+    RELEASE_DISABLED：置零开关未开（GSK 服务端版本确认前的保守默认）；
+    共锚守卫（anchor_shared）由调用方先行判断，这里不发请求。
+    """
 
     if anchor is None:
         return RELEASE_REFUSED
+    if not getattr(client, "allow_zero_delete", True):
+        logger.warning("reason_code=remote_release_disabled kind=%s", kind)
+        return RELEASE_DISABLED
     method_name = (
         "clear_group_mapping" if kind == MAPPING_GROUP else "unbind_mapping"
     )
     method = getattr(client, method_name, None)
     if not callable(method):
-        # 老 fake/旧客户端：个人侧用 clear_personal_mapping 等价置零。
-        method = getattr(client, "clear_personal_mapping", None)
-        if not callable(method) or kind == MAPPING_GROUP:
-            logger.warning("reason_code=remote_release_unsupported")
-            return RELEASE_REFUSED
+        logger.warning("reason_code=remote_release_unsupported")
+        return RELEASE_REFUSED
     try:
         await method(anchor)
     except GensokyoMappingMissingError:
@@ -142,12 +161,36 @@ async def release_remote(
     return RELEASE_CLEANED
 
 
+def anchor_shared(
+    store: QbindStore,
+    *,
+    anchor: Optional[str],
+    exclude_external_ids: Sequence[str] = (),
+) -> bool:
+    """M-3：该锚是否仍被其他 active 个人行共享。
+
+    历史上 ExistsError 同值回显可被吸收，多个身份行可能共享同一远端锚；
+    单方置零会静默清掉共有人映射（type=5 无 Bot scope，跨 scope 也算），
+    所以置零/清理前必须守卫。type=5 无 Bot 命名空间 → 扫描覆盖全部 scope。
+    """
+
+    if not anchor:
+        return False
+    target = str(anchor)
+    excluded = {str(value) for value in exclude_external_ids}
+    for record in store.list_locally_resolvable_personal_bindings():
+        if record.external_user_id in excluded:
+            continue
+        if record.remote_anchor == target or record.canonical_user_id == target:
+            return True
+    return False
+
+
 def classify_exists(
     error: GensokyoMappingError,
     want_value: str,
     *,
     reclaimed_this_round: bool = False,
-    sync_state_matches: bool = False,
 ) -> str:
     """把 ExistsError/MissingError 收敛成四类 reason_code（设计 §3.5）。"""
 
@@ -157,11 +200,9 @@ def classify_exists(
         raise TypeError("classify_exists only accepts mapping errors")
     if error.remote_value is None or str(error.remote_value) != str(want_value):
         return EXISTS_TARGET_HELD
-    if sync_state_matches:
-        return EXISTS_ALREADY_SYNCED
     if reclaimed_this_round:
         return EXISTS_REPLAY_RECLAIMED
-    # 同值回显但没有本地佐证：保持现状「目标态已达」的吸收语义（日志留痕）。
+    # 同值回显但没有本轮接管佐证：保持现状「目标态已达」的吸收语义（日志留痕）。
     return EXISTS_ALREADY_SYNCED
 
 
@@ -193,18 +234,23 @@ async def execute_takeover(
     takers: Sequence[TakerRow],
     sync_write: Callable[[], Awaitable[None]],
     verification_source: str = "qbind:qq_email",
+    expected_version: Optional[int] = None,
 ) -> TakeoverResult:
     """顶替命令序列（设计 §3.2 失败矩阵）：清远端→本地原子转移→同步新行。
 
-    1) 逐占用者按行锚置零；任一拒绝/未知 → 整体放弃（旧行保持，验证码仍有效）。
-    2) transfer_verified_personal 单事务；冲突 → 尝试复位已清理的旧行，
-       失败按「需人工对账」上报。
+    1) 逐占用者按行锚置零；服务端明确拒绝/结果未知 → 复位已清理行并整体放弃
+       （旧行保持，验证码仍有效，回执 C-07）。置零开关未开或锚被其他生效行
+       共享（M-3）时不动远端，记 deferred:* 继续——本地接管照常，远端残骸由
+       「批量重同步用户映射 对账」收敛。
+    2) transfer_verified_personal 单事务（M-2：带 expected_version 乐观锁）；
+       冲突 → 复位已清理旧行；复位也失败 → TakeoverCompensationError（m-4）。
     3) sync_write 由调用方提供（type=5 迁移 + 记锚）；失败不回滚本地，
        新行标 sync_pending（政策③）。
     """
 
     actions: list[tuple[str, str]] = []
     released_anchors: list[str] = []
+    taker_ids = tuple(taker.external_user_id for taker in takers)
     for taker in takers:
         if taker.binding_status == PERSONAL_DECLARED:
             # declared 从未写远端（现行政策），无需清理。
@@ -234,23 +280,30 @@ async def execute_takeover(
                 try:
                     await force(taker.external_user_id)
                     actions.append((taker.external_user_id, "cleared"))
+                    continue
                 except GensokyoMappingError:
-                    actions.append((taker.external_user_id, "residual:force_refused"))
-            else:
-                actions.append((taker.external_user_id, "residual:anchor_unknown"))
+                    actions.append((taker.external_user_id, "deferred:force_failed"))
+                    continue
+            actions.append((taker.external_user_id, "deferred:anchor_unknown"))
+            continue
+        if anchor_shared(
+            store,
+            anchor=anchor,
+            exclude_external_ids=(*taker_ids, new_external_user_id),
+        ):
+            # M-3：锚被本轮之外的其他生效行共享——置零会静默清除共有人映射。
+            actions.append((taker.external_user_id, "deferred:shared_anchor"))
             continue
         outcome = await release_remote(client, anchor=anchor)
-        if outcome == RELEASE_REFUSED:
-            for old_id in released_anchors:
-                await _try_restore(client, old_id, canonical_user_id)
-            return TakeoverResult("remote_refused", None, "gsk_release_refused")
-        action = "cleared" if outcome == RELEASE_CLEANED else "residual:unknown"
+        if outcome in (RELEASE_REFUSED, RELEASE_UNKNOWN):
+            await _restore_released(client, released_anchors, canonical_user_id)
+            return TakeoverResult(
+                "remote_refused", None, "gsk_release_" + outcome.lower()
+            )
+        action = "deferred:zero_disabled" if outcome == RELEASE_DISABLED else "cleared"
         if action == "cleared":
             released_anchors.append(taker.external_user_id)
         actions.append((taker.external_user_id, action))
-    if any(a.startswith("residual:") for _, a in actions):
-        # 无法安全清理旧行时中止顶替：远端残留交给对账，不做半吊子接管。
-        return TakeoverResult("remote_refused", None, "gsk_release_incomplete")
 
     try:
         binding = store.transfer_verified_personal(
@@ -262,14 +315,19 @@ async def execute_takeover(
             actor_user_id=new_external_user_id,
             verification_source=verification_source,
             operation_id=operation_id,
+            expected_version=expected_version,
         )
     except Exception as error:
-        for old_id in released_anchors:
-            await _try_restore(client, old_id, canonical_user_id)
+        restore_failed = await _restore_released(
+            client, released_anchors, canonical_user_id
+        )
         logger.warning(
             "reason_code=takeover_transfer_conflict detail=%s",
             " ".join(str(error).split())[:120],
         )
+        if restore_failed:
+            # m-4：本地已回滚但远端复位失败——上报专门异常，走「跑对账」回执。
+            raise TakeoverCompensationError("takeover_restore_failed") from error
         raise error
 
     try:
@@ -287,19 +345,37 @@ async def execute_takeover(
             " ".join(str(error).split())[:120],
         )
         return TakeoverResult("sync_pending", binding, "sync_pending")
+    deferred = any(a.startswith("deferred:") for _, a in actions)
+    if deferred:
+        # 远端清理被推迟（开关未开/共锚/无锚）：本地转移成立，回执需补对账尾句。
+        return TakeoverResult("transferred", binding, "remote_deferred")
     return TakeoverResult("transferred", binding)
 
 
-async def _try_restore(client: Any, old_external_id: str, canonical: str) -> None:
-    """补偿尝试：type=5(old_virtual→canonical) 复位旧行；失败只留日志。"""
+async def _restore_released(
+    client: Any, released_external_ids: Sequence[str], canonical: str
+) -> bool:
+    """批量复位已置零旧行；返回是否有复位失败（m-4 上报依据）。"""
+
+    failed = False
+    for old_id in released_external_ids:
+        if not await _try_restore(client, old_id, canonical):
+            failed = True
+    return failed
+
+
+async def _try_restore(client: Any, old_external_id: str, canonical: str) -> bool:
+    """补偿尝试：type=5(old_virtual→canonical) 复位旧行；失败留日志并回报。"""
 
     try:
         await client.set_personal_mapping(old_external_id, canonical)
+        return True
     except Exception:
         logger.exception(
             "reason_code=takeover_compensation_failed old=%s",
             old_external_id,
         )
+        return False
 
 
 def build_reconcile_report(
@@ -321,8 +397,23 @@ def build_reconcile_report(
         "drift": [],
         "residual": [],
         "missing": [],
+        # M-3 修复通道：共享同一锚的多条生效行（半态），列出供人工修复。
+        "shared_anchor": [],
     }
     consistent = 0
+    anchor_owners: dict[str, list[str]] = {}
+    for record in store.list_locally_resolvable_personal_bindings():
+        if not record.canonical_user_id:
+            continue
+        key = record.remote_anchor or record.canonical_user_id
+        anchor_owners.setdefault(key, []).append(record.external_user_id)
+    for anchor, owners in anchor_owners.items():
+        if len(owners) > 1:
+            buckets["shared_anchor"].append(
+                f"锚 …{anchor[-4:]} 被 {len(owners)} 条生效行共享："
+                + "、".join(owners[:4])
+                + "（置零清理会伤及共有人；先经『批量重同步用户映射』各行重写分锚）"
+            )
     for record in store.list_active_personal_bindings():
         if record.binding_status != PERSONAL_VERIFIED or not record.canonical_user_id:
             continue
@@ -387,6 +478,8 @@ def build_reconcile_report(
                 "anchor": revoked_canonical,
                 "bot_scope": revoked_scope,
                 "external_user_id": revoked_external,
+                # M-3：执行拍清残留前也要过共享锚守卫，防止误删共有人映射。
+                "shared": anchor_shared(store, anchor=revoked_canonical),
                 "label": f"本地已撤销（虚拟 {revoked_external}）→ 远端行仍在：可清理",
             }
         )
@@ -395,6 +488,7 @@ def build_reconcile_report(
         "drift": buckets["drift"],
         "residual": buckets["residual"],
         "missing": buckets["missing"],
+        "shared_anchor": buckets["shared_anchor"],
         "snapshot_total": len(snapshot_entries),
     }
 
@@ -405,14 +499,17 @@ __all__ = [
     "EXISTS_REPLAY_RECLAIMED",
     "EXISTS_TARGET_HELD",
     "RELEASE_CLEANED",
+    "RELEASE_DISABLED",
     "RELEASE_REFUSED",
     "RELEASE_UNKNOWN",
     "TAKEOVER_ALLOWED",
     "TAKEOVER_BLOCKED",
     "TAKEOVER_NO_TAKERS",
+    "TakeoverCompensationError",
     "TakeoverPlan",
     "TakeoverResult",
     "TakerRow",
+    "anchor_shared",
     "build_reconcile_report",
     "classify_exists",
     "execute_takeover",

@@ -19,6 +19,7 @@ QBind 是 Amia 插件生态唯一的个人/群组身份绑定边界。它负责�
 
 - Gensokyo `getid?type=5` 是「行迁移」写入：`oldRowValue` 必须是该行当前的远端锚点（本插件持久化在 `remote_anchor` 列），`newRowValue` 是新的 canonical QQ；首次绑定后虚拟 ID 锚已被消费，后续一律「当前锚→新值」。HTTP 成功只说明后端接受了映射更新，不证明用户拥有该 QQ 号。个人确认、同 QQ 重同步与顶替接管会调用此接口；Bot 管理员可用 `批量重同步用户映射` 对当前生效的 `verified` 个人记录批量重同步，`对账`/`对账 执行` 双拍核对并补清远端残留。
 - 因此未启用邮箱模式时，个人确认后的记录状态仍是 `declared`，兼容后台可通过 `get_real_qq(user_id, self_id)` 使用该声明值；启用 `QBIND_EMAIL_REQUIRED=true` 后，`qbindcode` 会把声明提升为 `verified`，普通业务门禁也只接受 `verified`。`QbindIdentityResolver` 只把已验证个人身份作为 `canonical_user_id` 返回；跨群共享等高信任功能仍应要求 `verified`。
+- `newRowValue=0` 的整行删除仅在 `QBIND_GSK_ZERO_DELETE=true` 时发出——默认**关**（审查修复轮 M-3：生产 GSK 版本未活体确认，老版本会把 0 当合法值留孤儿行，且历史上多条身份行可能共享同一锚，单方置零会静默清掉共有人映射）。关闭期间解绑/顶替的远端残留由「批量重同步用户映射 对账」收敛；共享锚的行对进「共锚半态」桶并跳过自动清理。开启前必须先做单行置零实机验证。
 - 群内确认只能证明申请人能在当前虚拟群中发消息，不能单独证明手填真实群号属于当前虚拟群。启用邮箱模式时，`qgconfirm` 先把候选真实群号放入 `pending_verification`，再把验证码发到发起人本人已完成个人认证的 `<QQ号>@qq.com`；只有 `qgcode` 成功后才写入 `verified`，群业务不会在邮箱认证前放行。未启用邮箱模式时，普通 `qgconfirm` 仍兼容本地 `declared` 流程。
 - QQ 邮箱验证码精确验证挑战中保存的 candidate QQ：先将原事件键的个人记录置为 verified，再预检候选事件键。type=5 明确返回 status=success 只表示后端接受映射更新，不证明 QQ 所有权。在当前部署假设（候选键等于映射后事件键）成立时，才会在同一 self_id 下原子创建 candidate 事件键到该 canonical 的 verified 别名；这不是适配器保证：适配器不提供映射 readback 或事件身份保证。原记录不会被替换。
 - 失败恢复只从当前原 source `S = (self_id, event.user_id)` 查找：必须恰有一条 purpose/scope/actor/external/candidate/status 精确匹配、group 为空的 `verified` challenge，才重试同一 source 到 QQ 的 type=5 同步；不会从候选事件键或 `user_id == candidate` 回查历史 challenge。0 条、多条、已撤销目标、映射冲突、source 版本在同步期间变化或远端结果失败/未知时均 fail-closed，不创建别名；业务门禁仍只精确查询当前 `(self_id, user_id)`。
@@ -94,7 +95,7 @@ QBIND_EMAIL_CODE_SECRET=<必填：验证码 HMAC 密钥，独立于 SMTP 密码>
 QBIND_EMAIL_CODE_TTL_SECONDS=600
 QBIND_EMAIL_MAX_ATTEMPTS=5
 QBIND_SMTP_TIMEOUT=15
-QBIND_GSK_ZERO_DELETE=true
+QBIND_GSK_ZERO_DELETE=false
 QBIND_GSK_FORCE_UNBIND=false
 QBIND_TAKEOVER_DECLARED=true
 QBIND_TAKEOVER_UNBIND_PENDING=true
@@ -153,9 +154,11 @@ QBind 还会保存一个受保护的用户↔群关系投影，供 Amia-Sync 读
 `declared`/`pending_verification` 群都不会进入可信关系列表。
 
 关系记录按当前 Bot `self_id` 隔离，同时保存虚拟 ID、真实 QQ/群号、群名、
-首次/最近观察时间和来源。个人解绑或群解绑会向下游投影发送撤销事件；本地
-QBind 数据库仍由 QBind 独占，Amia-Sync 插件只通过内部密钥保护的服务接口
-同步，不直接读取 `qbind.sqlite3`。
+首次/最近观察时间和来源。个人解绑或群解绑后，关系读取会因绑定行不再
+生效而自动停止返回该关系（读侧 join 生效绑定表）；本地 QBind 数据库仍由
+QBind 独占，Amia-Sync 插件只通过内部密钥保护的服务接口同步，不直接读取
+`qbind.sqlite3`。本插件不提供插件内注册的推送 observer（旧零调用 seam 已
+删除，2026-12-19 修复轮）。
 
 当前 Amia-Sync Server 的读取边界是：
 

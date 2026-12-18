@@ -1473,18 +1473,20 @@ class QbindStore:
                     (scope, new_user),
                 ).fetchone()
                 current = self._personal_from_row(row)
-                if expected_version is not None and (
-                    current is None or current.version != expected_version
-                ):
-                    raise BindingConflictError(
-                        "personal binding changed while takeover was pending"
-                    )
-                if (
+                if expected_version is not None:
+                    # 0 = 期望「行不存在」（M-2 窗口内被解绑/新建都算变更）。
+                    actual = current.version if current is not None else 0
+                    if actual != expected_version:
+                        raise BindingConflictError(
+                            "personal binding changed while takeover was pending"
+                        )
+                # M-1：幂等早退也必须撤销旧行并落审计，否则「双 active 行」
+                # 残留、replacement_events 缺失，而上层回执仍谎称已撤销。
+                already_verified = (
                     current is not None
                     and current.binding_status == PERSONAL_VERIFIED
                     and current.canonical_user_id == canonical
-                ):
-                    return current
+                )
                 now = _now()
                 for old_user, remote_action in old_holders:
                     old_id = _normalise(old_user, "old_external_user_id")
@@ -1566,6 +1568,8 @@ class QbindStore:
                             "remote_action": str(remote_action),
                         },
                     )
+                if already_verified:
+                    return current
                 if current is None:
                     connection.execute(
                         """
@@ -3818,7 +3822,7 @@ class QbindStore:
         token = _normalise(request_id, "request_id")
         with self._transaction() as connection:
             now = _now()
-            connection.execute(
+            cursor = connection.execute(
                 """
                 UPDATE confirmation_requests
                 SET status = ?, result_code = ?, updated_at = ?
@@ -3833,6 +3837,10 @@ class QbindStore:
             request = self._request_from_row(row)
             if request is None:
                 return None
+            # m-5：只有真正把 pending 行改成 canceled 才允许写代撤审计，
+            # 重复取消/已终态请求的 no-op 不得伪造 supersede 记录。
+            if cursor.rowcount == 0:
+                return request
             # 代撤审计：操作者不是请求发起人时落 group.request_superseded。
             if (
                 actor_user_id is not None

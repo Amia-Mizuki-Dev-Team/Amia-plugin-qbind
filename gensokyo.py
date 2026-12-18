@@ -24,6 +24,8 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 
+from . import config
+
 
 logger = logging.getLogger(__name__)
 
@@ -157,15 +159,6 @@ def _numeric_id(value: object, field: str) -> str:
     return text
 
 
-def _env_flag(name: str, default: bool) -> bool:
-    """Read a boolean transport-feature switch from the environment."""
-
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
-
-
 def _is_loopback_url(value: str) -> bool:
     try:
         host = urlsplit(value).hostname
@@ -204,10 +197,11 @@ class GensokyoMappingClient:
         if self.timeout <= 0:
             self.timeout = 5.0
         # 服务端（现行 Rust 实现）自 2026-08 起 type=5 newRowValue=0 是完整删除；
-        # 旧 Go 版只删半边，故删除能力用开关门控，拒绝时由调用方降级为对账。
-        self.allow_zero_delete = _env_flag("QBIND_GSK_ZERO_DELETE", True)
-        # type=18 按身份整族清除，破坏面大；活体确认部署后端前默认关闭。
-        self.allow_force_unbind = _env_flag("QBIND_GSK_FORCE_UNBIND", False)
+        # 旧 Go 版把 0 当合法值会留孤儿行，部署版本未活体确认（M-3/Major-2），
+        # 开关单点声明在 config.gsk_zero_delete（默认关）。
+        self.allow_zero_delete = config.gsk_zero_delete()
+        # type=18 按身份整族清除，破坏面大；config.gsk_force_unbind 默认关。
+        self.allow_force_unbind = config.gsk_force_unbind()
 
     async def _request_json(self, params: dict[str, str], operation: str) -> Any:
         try:

@@ -262,7 +262,8 @@ class TestRealRevokeFormat(RealRevokeBase):
         message = self.invoke(self.operator_event(), "1234")
         self.assertIn("真实群号格式不正确", message)
         self.assertIn("5-12", message)
-        self.assertIn(f"qgunbind {REAL_ID}", message)
+        # 红线：示例用占位形态，不内嵌具体长数字群号。
+        self.assertIn("qgunbind <真实群号>", message)
         self.assertNotIn("已撤销", message)
         self.assertEqual(
             self.store().get_group(SCOPE, VERIFIED_VIRTUAL).binding_status,

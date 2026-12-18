@@ -7,6 +7,7 @@ classify_exists 四分支、快照双形态、new=0 开关与降级、懒探测�
 
 from __future__ import annotations
 
+import os
 import unittest
 from unittest.mock import patch
 
@@ -49,15 +50,10 @@ class TestClassifyExists(unittest.TestCase):
             rebind.classify_exists(echoless, want), rebind.EXISTS_TARGET_HELD
         )
         self.assertEqual(
-            rebind.classify_exists(
-                same, want, sync_state_matches=True
-            ),
-            rebind.EXISTS_ALREADY_SYNCED,
+            rebind.classify_exists(same, want), rebind.EXISTS_ALREADY_SYNCED
         )
         self.assertEqual(
-            rebind.classify_exists(
-                same, want, reclaimed_this_round=True
-            ),
+            rebind.classify_exists(same, want, reclaimed_this_round=True),
             rebind.EXISTS_REPLAY_RECLAIMED,
         )
         self.assertEqual(
@@ -80,7 +76,25 @@ class TestGensokyoZeroDeleteSwitch(unittest.TestCase):
     def _client(self):
         return GensokyoMappingClient(base_url="http://127.0.0.1:15630")
 
-    def test_zero_delete_allowed_by_default(self):
+    def test_zero_delete_disabled_by_default(self):
+        # M-3/Major-2：GSK 版本未活体确认前置零默认关——客户端不得发请求。
+        from src.plugins.qbind import gensokyo as gmod
+
+        class BoomHttp:
+            def __init__(self, *a, **k):
+                raise AssertionError("must not call GSK when disabled")
+
+        with (
+            patch.dict("os.environ", {}, clear=False),
+            patch.object(gmod.httpx, "AsyncClient", BoomHttp),
+        ):
+            os.environ.pop("QBIND_GSK_ZERO_DELETE", None)
+            client = self._client()
+            self.assertFalse(client.allow_zero_delete)
+            with self.assertRaises(GensokyoMappingError):
+                run(client.unbind_mapping("1234567"))
+
+    def test_zero_delete_allowed_when_switch_on(self):
         from src.plugins.qbind import gensokyo as gmod
 
         class Resp:
@@ -105,23 +119,16 @@ class TestGensokyoZeroDeleteSwitch(unittest.TestCase):
                 FakeHttp.calls.append(params)
                 return Resp()
 
-        with patch.object(gmod.httpx, "AsyncClient", FakeHttp):
+        with (
+            patch.dict(os.environ, {"QBIND_GSK_ZERO_DELETE": "true"}),
+            patch.object(gmod.httpx, "AsyncClient", FakeHttp),
+        ):
             client = self._client()
-            self.assertTrue(client.allow_zero_delete)
             run(client.unbind_mapping("1234567"))
         self.assertEqual(
             FakeHttp.calls,
             [{"type": "5", "oldRowValue": "1234567", "newRowValue": "0"}],
         )
-
-    def test_zero_delete_refused_when_switch_off(self):
-        import os
-
-        with patch.dict(os.environ, {"QBIND_GSK_ZERO_DELETE": "false"}):
-            client = self._client()
-            with self.assertRaises(GensokyoMappingError) as ctx:
-                run(client.unbind_mapping("1234567"))
-            self.assertIn("disabled", str(ctx.exception))
 
     def test_force_unbind_disabled_by_default(self):
         client = self._client()
@@ -271,6 +278,67 @@ class TestTwoStepAndFallbacks(TakeoverFlowBase):
             qbind.storage.PERSONAL_REVOKED,
         )
 
+    def test_unbind_shared_anchor_is_deferred_not_cleared(self):
+        # M-3：锚被另一生效行共享时，解绑不得置零远端。
+        store = qbind.get_store()
+        store.declare_personal(
+            bot_scope="bot-a",
+            external_user_id="user-a",
+            canonical_user_id="1234567",
+            bound_by_user_id="user-a",
+            verification_source="test",
+        )
+        store.verify_personal(
+            bot_scope="bot-a",
+            external_user_id="user-a",
+            verified_by="user-a",
+            verification_source="qbind:qq_email",
+        )
+        store.declare_personal(
+            bot_scope="bot-a",
+            external_user_id="user-b",
+            canonical_user_id="1234567",
+            bound_by_user_id="user-b",
+            verification_source="test",
+            allow_verified_canonical_reuse=True,
+        )
+        store.verify_personal(
+            bot_scope="bot-a",
+            external_user_id="user-b",
+            verified_by="user-b",
+            verification_source="qbind:qq_email",
+        )
+        for uid in ("user-a", "user-b"):
+            store.set_remote_anchor(
+                bot_scope="bot-a",
+                external_id=uid,
+                mapping_kind=MAPPING_PERSONAL,
+                anchor="1234567",
+            )
+        record = store.get_personal("bot-a", "user-a")
+        request = store.create_confirmation(
+            request_kind="personal_unbind",
+            bot_scope="bot-a",
+            actor_user_id="user-a",
+            external_user_id="user-a",
+            candidate_id="1234567",
+            expected_version=record.version,
+            ttl_seconds=60,
+        )
+
+        result = run(qbind._execute_personal_unbind(FakeEvent("user-a"), request))
+
+        self.assertIn("仍与其他生效身份共享", result)
+        self.assertEqual(self.mapping.clear_calls, [])
+        self.assertEqual(
+            store.get_personal("bot-a", "user-a").binding_status,
+            qbind.storage.PERSONAL_REVOKED,
+        )
+        self.assertEqual(
+            store.get_personal("bot-a", "user-b").binding_status,
+            qbind.storage.PERSONAL_VERIFIED,
+        )
+
     def test_lazy_probe_backfills_anchor(self):
         from test_acceptance_matrix import FakeMapping as AcceptanceFakeMapping
 
@@ -385,6 +453,35 @@ class TestReconcileDoubleStep(TakeoverFlowBase):
             any(row["event_type"] == "personal.reconciled" for row in audits)
         )
 
+    def test_reconcile_lists_shared_anchor_group(self):
+        # M-3 修复通道：共享锚的生效行对必须出现在「共锚半态」桶。
+        store = qbind.get_store()
+        store.declare_personal(
+            bot_scope="bot-a", external_user_id="shared-a",
+            canonical_user_id="1234567", bound_by_user_id="shared-a",
+            verification_source="test",
+        )
+        store.verify_personal(
+            bot_scope="bot-a", external_user_id="shared-a",
+            verified_by="shared-a", verification_source="test",
+        )
+        store.declare_personal(
+            bot_scope="bot-a", external_user_id="shared-b",
+            canonical_user_id="1234567", bound_by_user_id="shared-b",
+            verification_source="test",
+            allow_verified_canonical_reuse=True,
+        )
+        store.verify_personal(
+            bot_scope="bot-a", external_user_id="shared-b",
+            verified_by="shared-b", verification_source="test",
+        )
+        mapping = self._snapshot_mapping()
+        mapping.snapshot = []
+        qbind.set_mapping_client(mapping)
+
+        report = self._invoke("对账")
+        self.assertIn("共锚半态 1 组", report)
+
     def test_reconcile_degrades_without_snapshot(self):
         qbind.set_mapping_client(self.mapping)  # 无 fetch_snapshot 的旧 fake
 
@@ -446,6 +543,28 @@ class TestGroupCancelMatrix(GroupFlowBase):
         message = self._invoke_cancel(self.group_event("admin-1", "admin"), request.request_id)
         self.assertIn("已取消", message)
 
+    def test_repeated_supersede_writes_single_audit(self):
+        # m-5：no-op 取消（行已是终态）不得再伪造 supersede 审计。
+        request = self._pending_request("admin-1")
+        store = qbind.get_store()
+        store.cancel_confirmation(
+            request.request_id,
+            result_code="operator_canceled",
+            actor_user_id="owner-1",
+            operation_id=request.request_id,
+        )
+        store.cancel_confirmation(
+            request.request_id,
+            result_code="operator_canceled",
+            actor_user_id="owner-1",
+            operation_id=request.request_id,
+        )
+        audits = store.list_audit(limit=50)
+        events = [
+            row for row in audits if row["event_type"] == "group.request_superseded"
+        ]
+        self.assertEqual(len(events), 1)
+
 
 class TestRebindPureHelpers(unittest.TestCase):
     def test_release_remote_three_states(self):
@@ -489,6 +608,17 @@ class TestRebindPureHelpers(unittest.TestCase):
         self.assertEqual(
             run(rebind.release_remote(OkClient(), anchor=None)),
             rebind.RELEASE_REFUSED,
+        )
+
+        class DisabledClient:
+            allow_zero_delete = False
+
+            async def unbind_mapping(self, anchor):  # pragma: no cover
+                raise AssertionError("must not call GSK when disabled")
+
+        self.assertEqual(
+            run(rebind.release_remote(DisabledClient(), anchor="1")),
+            rebind.RELEASE_DISABLED,
         )
 
 

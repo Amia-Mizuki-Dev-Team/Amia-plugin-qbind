@@ -97,6 +97,11 @@ class FakeMapping:
         if self.clear_error is not None:
             raise self.clear_error
 
+    async def unbind_mapping(self, row_anchor: object):
+        # 真实客户端的置零入口（rebind.release_remote 个人侧唯一探测名）；
+        # 与 clear_personal_mapping 同记 clear_calls 便于断言。
+        await self.clear_personal_mapping(row_anchor)
+
     async def set_group_mapping(self, virtual_group_id: object, real_group_id: object):
         self.group_set_calls.append((str(virtual_group_id), str(real_group_id)))
         if self.set_error is not None:
