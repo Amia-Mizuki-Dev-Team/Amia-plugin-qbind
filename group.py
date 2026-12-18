@@ -580,17 +580,17 @@ def _request_result_message(request: ConfirmationRequest) -> str:
     if request.result_code == "operator_canceled":
         # C-19：被代撤者的被动感知口径。
         return (
-            "ℹ️ 你上次的群绑定请求已由群管理角色撤销（原因见 qgstatus 时间线）。"
-            "如不认可，请联系群主核实。"
+            "ℹ️ 你上次的群绑定请求被群管理角色撤销了（原因见 qgstatus 时间线）。"
+            "觉得不对就找群主核实一下。"
         )
     if request.result_code == "backend_applied_unrecorded":
-        return "⚠️ 外部状态更新了，但 QGroupBind 本地记录未完整保存；请联系 Bot 管理员恢复，暂不报告为完全成功。"
+        return "⚠️ 远端状态更新了，本地记录却没存全；这次先不算成功，请联系 Bot 管理员恢复。"
     if request.status == REQUEST_EXPIRED:
         return "⏰ 群绑定确认已过期，请重新发起。"
     if request.status == REQUEST_CANCELED:
         return "✅ 群绑定确认请求已取消。"
     if request.status == REQUEST_BACKEND_UNKNOWN:
-        return "⚠️ 外部验证结果未知，群绑定保留为可恢复请求；请稍后再次点击确认。"
+        return "⚠️ 远端验证结果还不明确，这次群绑定先保留着；稍后重新点一次确认就行。"
     return f"请求状态：{request.status}。"
 
 
@@ -701,7 +701,7 @@ async def ensure_group_bound(event: Any, bot: Bot) -> bool:
             event,
             _message(
                 "### 🔒 当前群身份暂不可用\n\n"
-                "> 当前 Bot 下个人与群绑定都必须通过验证，且两项远端映射均明确同步成功；本次业务请求未执行。"
+                "> 个人与群绑定都要验证通过、远端映射也都同步成功，本群业务才能用；本次请求未执行。"
             ),
         )
         return False
@@ -1804,7 +1804,7 @@ async def qgstatus_handler(event: GroupMessageEvent):
     if record is None:
         await qgstatus.finish(
             _message(
-                "### ℹ️ 当前群尚未建立 QGroupBind 记录",
+                "### ℹ️ 本群还没有群绑定记录",
                 _group_action_buttons(include_bind=True),
             )
         )
@@ -1823,7 +1823,7 @@ async def qgstatus_handler(event: GroupMessageEvent):
         details.append(f"原因：`{record.last_error}`")
     await qgstatus.finish(
         _message(
-            "### QGroupBind 状态\n\n" + "\n".join(details),
+            "### 群绑定状态\n\n" + "\n".join(details),
             _group_action_buttons(
                 include_status=True,
                 include_rebind=can_view_candidate

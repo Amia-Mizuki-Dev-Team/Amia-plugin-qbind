@@ -667,7 +667,7 @@ async def _send_bind_prompt_once(event: MessageEvent, bot: Bot) -> bool:
         content = (
             "### 🔒 请先完成 QQ 号绑定\n\n"
             "> 当前 Bot 下还没有你的个人 QQ 号绑定。\n"
-            "> 请发送 `qbind <你的QQ号>` 并确认；绑定后业务后台会读取此声明值，后续安全审核另行完成。"
+            "> 请发送 `qbind <你的QQ号>` 并确认；确认后业务功能就按这个 QQ 认你，安全审核之后另行完成。"
         )
     await bot.send(
         event,
@@ -1176,8 +1176,8 @@ def _request_message(request: ConfirmationRequest) -> str:
     if request.result_code == "operator_canceled":
         # C-19：被代撤者再次触达同一请求时的被动感知。
         return (
-            "ℹ️ 你上次的绑定请求已由群管理角色撤销（原因见 qgstatus 时间线）。"
-            "如不认可，请联系群主核实。"
+            "ℹ️ 你上次的绑定请求被群管理角色撤销了（原因见 qgstatus 时间线）。"
+            "觉得不对就找群主核实一下。"
         )
     if request.result_code == "failed":
         # C-14 同族：不再说「本地状态更新失败」这类与库态矛盾的措辞。
@@ -1186,7 +1186,7 @@ def _request_message(request: ConfirmationRequest) -> str:
             "连续失败请联系 Bot 管理员并附本条时间。"
         )
     if request.result_code == "backend_applied_unrecorded":
-        return "⚠️ 后端状态已变化，但本地持久化未完成；未报告为完全成功，请联系 Bot 管理员恢复。"
+        return "⚠️ 后端状态已经变了，本地这步没记录上；这次先不算完全成功，请联系 Bot 管理员恢复。"
     if request.status == REQUEST_EXPIRED:
         return "⏰ 确认请求已过期，请重新发起。"
     if request.status == REQUEST_CANCELED:
@@ -1213,7 +1213,7 @@ C_UNBOUND_NO_REMOTE = (
     "✅ 本地解绑已完成（该绑定未留有远端映射记录，无需清理），历史审计已保留。"
 )
 C_UNBOUND_DEFERRED = (
-    "✅ 本地解绑已完成；远端映射未清理（置零清理开关未启用，服务端版本确认后再开）。"
+    "✅ 本地解绑已完成；远端映射暂未清理（远端清理开关还没开，确认服务端版本后才启用）。"
     "管理员可执行：批量重同步用户映射 对账 核对。"
 )
 C_UNBOUND_SHARED = (
@@ -2289,7 +2289,7 @@ async def handle_personal_mapping_resync(
     await matcher.finish(
         f"批量重同步完成：成功 {succeeded} 条，失败 {failed} 条，"
         f"重复跳过 {skipped} 条，台账已记跳过 {ledger_skipped} 条"
-        "（ledger 匹配即未再探远端；需强制重写请先跑『对账』）。"
+        "（台账对得上的就不再碰远端；要强制重写，先跑『对账』）。"
         + ("失败项未自动重试，请管理员评估后再决定。" if failed else "")
     )
 
@@ -2673,7 +2673,7 @@ async def qbindcode_handler(
         await qbindcode.finish(
             _reply(
                 "### ❌ 已验证请求不能用于当前身份\n\n"
-                "> 请先发送 `qbind <你的QQ号>` 获取新的邮箱验证码；历史请求不会重建事件别名。",
+                "> 请先发送 `qbind <你的QQ号>` 获取新的邮箱验证码；旧请求的验证结果挪不到新身份上。",
                 _personal_action_buttons(user_id, include_unbind=False),
             )
         )
@@ -2822,7 +2822,7 @@ async def qbindcode_handler(
         elif outcome == "takeover_deferred":
             takeover_tail = (
                 "\n> ⚠️ 旧身份的远端残留本次未自动清理"
-                "（共享锚或置零开关未开），不影响新绑定；"
+                "（与其他身份共享远端锚，或清理开关未开），不影响新绑定；"
                 "管理员可用『批量重同步用户映射 对账』处理。"
             )
         else:
@@ -3316,7 +3316,7 @@ async def qbind_help_handler(event: MessageEvent, matcher: Matcher) -> None:
     lines = ["### 📘 QBind 命令一览"]
     for title, body in _HELP_SECTIONS:
         lines.append(f"> {title}：{body}")
-    lines.append("> 个人绑定两步走：qbind 直接发码 → qbindcode 输码生效；旧绑定自动接管。")
+    lines.append("> 个人绑定就两步：qbind 发码 → qbindcode 输码生效；旧绑定会自动接管。")
     text = "\n".join(lines)
     if config.help_image_enabled():
         try:
