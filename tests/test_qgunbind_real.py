@@ -1,17 +1,15 @@
 """Coverage for revoking group bindings by real group number (``qgunbind <id>``).
 
-The preview/execute pair added in commit 00e4ce9 depends on
-``QbindStore.list_groups_by_real`` to see *every* active claim on one real
-group id, because ``get_group_by_real`` only reports the newest one.
-``conflict``/``pending_verification`` rows still occupy the number but
-``revoke_group`` refuses to revoke them (``storage.py:2563``); the command
-must therefore report them as skipped instead of failing the whole run.
-That skip is the current expected behaviour, not a defect.
+r2 §B-2：预览仍对群主/管理员开放（只读），执行步收紧为 Bot 管理员。
+``QbindStore.list_groups_by_real`` 报告一个真实群号上的全部生效占用行；
+``conflict``/``pending_verification`` 行由 ``revoke_group`` 拒绝撤销，
+命令按跳过报告而不是整批失败——这是当前预期行为，不是缺陷。
 """
 
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from test_qbind import qbind
 from test_acceptance_matrix import (
@@ -92,6 +90,11 @@ class RealRevokeBase(AcceptanceBase):
 
     def operator_event(self, user_id: str = OPERATOR, role: str = "owner"):
         return FakeEvent(user_id, group_id=VERIFIED_VIRTUAL, role=role)
+
+    def as_bot_superuser(self):
+        """执行步需要 Bot 管理员（r2 §B-2）；测试用 patch 模拟 superusers 配置。"""
+
+        return patch.object(group, "is_bot_superuser", lambda user_id: True)
 
     def invoke(self, event, value: str):
         return run(
@@ -187,7 +190,10 @@ class TestRealRevokeExecute(RealRevokeBase):
             )
         )
 
-        message = self.invoke(self.operator_event(), f"confirm {REAL_ID}")
+        with self.as_bot_superuser():
+            message = self.invoke(
+                self.operator_event(), f"confirm {REAL_ID}"
+            )
 
         self.assertIn("已撤销 1 条，跳过 1 条（状态已变化）", message)
         self.assertIsNone(self.store().get_group_by_real(SCOPE, REAL_ID))
@@ -202,7 +208,8 @@ class TestRealRevokeExecute(RealRevokeBase):
 
     def test_confirm_keeps_conflict_row_and_does_not_clear_remote_mapping(self):
         conflict, _ = self.seed_shared_real()
-        self.invoke(self.operator_event(), f"confirm {REAL_ID}")
+        with self.as_bot_superuser():
+            self.invoke(self.operator_event(), f"confirm {REAL_ID}")
         survivor = self.store().get_group(SCOPE, CONFLICT_VIRTUAL)
         self.assertEqual(survivor.binding_status, qbind.storage.GROUP_CONFLICT)
         self.assertEqual(survivor.real_group_id, REAL_ID)
@@ -215,9 +222,22 @@ class TestRealRevokeExecute(RealRevokeBase):
 class TestRealRevokeEmpty(RealRevokeBase):
     def test_unknown_real_group_id_reports_no_occupying_binding(self):
         for value in (REAL_ID, f"confirm {REAL_ID}"):
-            with self.subTest(value=value):
+            with self.subTest(value=value), self.as_bot_superuser():
                 message = self.invoke(self.operator_event(), value)
                 self.assertIn("没有找到占用该真实群号的群绑定", message)
+
+    def test_execute_step_by_group_owner_is_refused(self):
+        # r2 §B-2：群主不再能直接执行跨群释放（C-16），行不会被撤销。
+        conflict, verified = self.seed_shared_real()
+        message = self.invoke(self.operator_event(), f"confirm {REAL_ID}")
+        self.assertIn("跨群释放需要 Bot 管理员", message)
+        self.assertEqual(
+            self.store().get_group(SCOPE, VERIFIED_VIRTUAL).binding_status,
+            qbind.storage.GROUP_VERIFIED,
+        )
+        self.assertEqual(
+            self.store().get_group(SCOPE, CONFLICT_VIRTUAL).version, conflict.version
+        )
 
 
 class TestRealRevokePermissions(RealRevokeBase):
@@ -226,7 +246,7 @@ class TestRealRevokePermissions(RealRevokeBase):
         for value in (REAL_ID, f"confirm {REAL_ID}"):
             with self.subTest(value=value):
                 message = self.invoke(self.operator_event(role="member"), value)
-                self.assertIn("没有群解绑权限", message)
+                self.assertIn("需要群主或群管理员身份", message)
         self.assertEqual(
             self.store().get_group(SCOPE, VERIFIED_VIRTUAL).version, verified.version
         )

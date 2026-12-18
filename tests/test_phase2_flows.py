@@ -1,0 +1,496 @@
+"""Phase 2 新增验收：行锚/降级/对账双拍/群权限矩阵/两拍流/密钥缺失。
+
+基线 204 用例（14 号黑板）之外，本文件按设计 §6 新增清单补齐：
+classify_exists 四分支、快照双形态、new=0 开关与降级、懒探测回锚、
+对账「预览/执行」双拍、qgcancel 代撤矩阵、两拍绑定流、code_secret 缺失拒发码。
+"""
+
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch
+
+from test_qbind import qbind
+from test_acceptance_matrix import (
+    AcceptanceBase,
+    FakeEvent,
+    FinishSignal,
+    PlainArg,
+    capture_handler,
+    run,
+)
+from test_batch_mapping import BatchArg
+from src.plugins.qbind import group, rebind
+from src.plugins.qbind.gensokyo import (
+    GensokyoMappingClient,
+    GensokyoMappingError,
+    GensokyoMappingExistsError,
+    GensokyoMappingMissingError,
+)
+from src.plugins.qbind.mail import (
+    MailConfigurationError,
+    QbindEmailService,
+    SMTPConfig,
+)
+from src.plugins.qbind.storage import MAPPING_PERSONAL
+
+
+class TestClassifyExists(unittest.TestCase):
+    def test_four_branch_matrix(self):
+        want = "1234567"
+        held = GensokyoMappingExistsError("已存在", remote_value="7654321")
+        same = GensokyoMappingExistsError("已存在", remote_value=want)
+        echoless = GensokyoMappingExistsError("已存在", remote_value=None)
+        missing = GensokyoMappingMissingError("不存在:999", virtual_id="999")
+        self.assertEqual(
+            rebind.classify_exists(held, want), rebind.EXISTS_TARGET_HELD
+        )
+        self.assertEqual(
+            rebind.classify_exists(echoless, want), rebind.EXISTS_TARGET_HELD
+        )
+        self.assertEqual(
+            rebind.classify_exists(
+                same, want, sync_state_matches=True
+            ),
+            rebind.EXISTS_ALREADY_SYNCED,
+        )
+        self.assertEqual(
+            rebind.classify_exists(
+                same, want, reclaimed_this_round=True
+            ),
+            rebind.EXISTS_REPLAY_RECLAIMED,
+        )
+        self.assertEqual(
+            rebind.classify_exists(missing, want), rebind.EXISTS_ANCHOR_MISSING
+        )
+
+
+class TestNormalizeSnapshot(unittest.TestCase):
+    def test_null_list_and_wrapped_forms(self):
+        # Go 空库 mappings=null、Rust 空库 []、以及裸 {"mappings": [...]}。
+        self.assertEqual(rebind.normalize_snapshot(None), [])
+        self.assertEqual(rebind.normalize_snapshot({"mappings": None}), [])
+        self.assertEqual(rebind.normalize_snapshot({"mappings": []}), [])
+        entries = [{"real_id": "1234567", "virtual_id": "111", "username": "u"}]
+        self.assertEqual(rebind.normalize_snapshot({"mappings": entries}), entries)
+        self.assertEqual(rebind.normalize_snapshot(entries), entries)
+
+
+class TestGensokyoZeroDeleteSwitch(unittest.TestCase):
+    def _client(self):
+        return GensokyoMappingClient(base_url="http://127.0.0.1:15630")
+
+    def test_zero_delete_allowed_by_default(self):
+        from src.plugins.qbind import gensokyo as gmod
+
+        class Resp:
+            status_code = 200
+
+            def json(self):
+                return {"status": "success"}
+
+        class FakeHttp:
+            calls = []
+
+            def __init__(self, *a, **k):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return None
+
+            async def get(self, url, *, params, headers=None):
+                FakeHttp.calls.append(params)
+                return Resp()
+
+        with patch.object(gmod.httpx, "AsyncClient", FakeHttp):
+            client = self._client()
+            self.assertTrue(client.allow_zero_delete)
+            run(client.unbind_mapping("1234567"))
+        self.assertEqual(
+            FakeHttp.calls,
+            [{"type": "5", "oldRowValue": "1234567", "newRowValue": "0"}],
+        )
+
+    def test_zero_delete_refused_when_switch_off(self):
+        import os
+
+        with patch.dict(os.environ, {"QBIND_GSK_ZERO_DELETE": "false"}):
+            client = self._client()
+            with self.assertRaises(GensokyoMappingError) as ctx:
+                run(client.unbind_mapping("1234567"))
+            self.assertIn("disabled", str(ctx.exception))
+
+    def test_force_unbind_disabled_by_default(self):
+        client = self._client()
+        self.assertFalse(client.allow_force_unbind)
+        with self.assertRaises(GensokyoMappingError):
+            run(client.force_unbind("1234567"))
+
+
+class TakeoverFlowBase(AcceptanceBase):
+    """邮箱模式 + fake 邮件/fake 映射的个人流基座。"""
+
+    def setUp(self):
+        super().setUp()
+        from test_personal_takeover import FakeSender
+
+        self.mail_sender = FakeSender()
+        self.email_service = QbindEmailService(
+            SMTPConfig(
+                host="smtp.test",
+                port=465,
+                use_ssl=True,
+                username="bot@example.test",
+                password="test-password",
+                from_address="bot@example.test",
+                timeout_seconds=5.0,
+                challenge_ttl_seconds=600.0,
+                max_attempts=5,
+                resend_cooldown_seconds=0.0,
+                required=True,
+                code_secret="test-code-secret",
+            ),
+            sender=self.mail_sender,
+        )
+        qbind.set_email_service(self.email_service)
+
+
+class TestTwoStepAndFallbacks(TakeoverFlowBase):
+    def test_bind_two_step_no_confirmation_row(self):
+        event = FakeEvent("user-a")
+        message = run(
+            capture_handler(
+                qbind.bind, qbind.bind_handler, event, None, PlainArg("1234567")
+            )
+        )
+        self.assertIn("验证码已发到绑定 QQ 的邮箱", message)
+        self.assertIsNone(
+            qbind.get_store().find_confirmation(
+                request_kind="personal_bind",
+                bot_scope="bot-a",
+                actor_user_id="user-a",
+                external_user_id="user-a",
+            )
+        )
+        self.assertEqual(len(self.mail_sender.messages), 1)
+
+    def test_unbind_pending_self_row_still_blocked(self):
+        store = qbind.get_store()
+        store.declare_personal(
+            bot_scope="bot-a",
+            external_user_id="user-a",
+            canonical_user_id="1234567",
+            bound_by_user_id="user-a",
+            verification_source="test",
+        )
+        store.mark_personal_unbind_pending(
+            bot_scope="bot-a", external_user_id="user-a"
+        )
+        message = run(
+            capture_handler(
+                qbind.bind,
+                qbind.bind_handler,
+                FakeEvent("user-a"),
+                None,
+                PlainArg("7654321"),
+            )
+        )
+        self.assertIn("个人绑定正在解绑", message)
+
+    def test_missing_code_secret_refuses_send(self):
+        broken = QbindEmailService(
+            SMTPConfig(
+                host="smtp.test",
+                port=465,
+                use_ssl=True,
+                username="bot@example.test",
+                password="test-password",
+                from_address="bot@example.test",
+                timeout_seconds=5.0,
+                challenge_ttl_seconds=600.0,
+                max_attempts=5,
+                resend_cooldown_seconds=0.0,
+                required=True,
+                code_secret="",
+            ),
+            sender=self.mail_sender,
+        )
+        qbind.set_email_service(broken)
+        message = run(
+            capture_handler(
+                qbind.bind, qbind.bind_handler, FakeEvent("user-a"), None, PlainArg("1234567")
+            )
+        )
+        # C-12：固定文案，不透出密钥缺失细节；挑战不落库。
+        self.assertIn("验证码邮件发送失败", message)
+        self.assertNotIn("CODE_SECRET", message)
+        self.assertEqual(self.mail_sender.messages, [])
+        with self.assertRaises(MailConfigurationError):
+            broken.new_code("challenge-x")
+
+    def test_unbind_release_failure_is_honest(self):
+        store = qbind.get_store()
+        store.declare_personal(
+            bot_scope="bot-a",
+            external_user_id="user-a",
+            canonical_user_id="1234567",
+            bound_by_user_id="user-a",
+            verification_source="test",
+        )
+        store.verify_personal(
+            bot_scope="bot-a",
+            external_user_id="user-a",
+            verified_by="user-a",
+            verification_source="qbind:qq_email",
+        )
+        record = store.get_personal("bot-a", "user-a")
+        store.set_remote_anchor(
+            bot_scope="bot-a",
+            external_id="user-a",
+            mapping_kind=MAPPING_PERSONAL,
+            anchor="1234567",
+        )
+        request = store.create_confirmation(
+            request_kind="personal_unbind",
+            bot_scope="bot-a",
+            actor_user_id="user-a",
+            external_user_id="user-a",
+            candidate_id="1234567",
+            expected_version=record.version,
+            ttl_seconds=60,
+        )
+        self.mapping.clear_error = GensokyoMappingError("server refused", retryable=False)
+        result = run(qbind._execute_personal_unbind(FakeEvent("user-a"), request))
+        self.assertIn("远端映射暂未清除", result)
+        self.assertEqual(self.mapping.clear_calls, ["1234567"])
+        self.assertEqual(
+            store.get_personal("bot-a", "user-a").binding_status,
+            qbind.storage.PERSONAL_REVOKED,
+        )
+
+    def test_lazy_probe_backfills_anchor(self):
+        from test_acceptance_matrix import FakeMapping as AcceptanceFakeMapping
+
+        class ProbingMapping(AcceptanceFakeMapping):
+            async def probe_row(self, value):
+                return "1234567"
+
+        store = qbind.get_store()
+        store.declare_personal(
+            bot_scope="bot-a",
+            external_user_id="user-a",
+            canonical_user_id="1234567",
+            bound_by_user_id="user-a",
+            verification_source="test",
+        )
+        store.verify_personal(
+            bot_scope="bot-a",
+            external_user_id="user-a",
+            verified_by="user-a",
+            verification_source="qbind:qq_email",
+        )
+        probing = ProbingMapping()
+        qbind.set_mapping_client(probing)
+        run(qbind.sync_verified_personal_mapping("bot-a", "user-a"))
+        record = store.get_personal("bot-a", "user-a")
+        # 首次写：probe 回填锚=1234567 后 type=5(锚→real)（不是恒用 virtual）。
+        self.assertEqual(probing.set_calls[0], ("1234567", "1234567"))
+        self.assertEqual(record.remote_anchor, "1234567")
+
+
+class TestReconcileDoubleStep(TakeoverFlowBase):
+    def _seed_revoked(self):
+        store = qbind.get_store()
+        store.declare_personal(
+            bot_scope="bot-a",
+            external_user_id="ghost-user",
+            canonical_user_id="1234567",
+            bound_by_user_id="ghost-user",
+            verification_source="test",
+        )
+        store.verify_personal(
+            bot_scope="bot-a",
+            external_user_id="ghost-user",
+            verified_by="ghost-user",
+            verification_source="qbind:qq_email",
+        )
+        store.mark_personal_unbind_pending(
+            bot_scope="bot-a", external_user_id="ghost-user"
+        )
+        store.complete_personal_unbind(
+            bot_scope="bot-a",
+            external_user_id="ghost-user",
+            operation_id="seed",
+        )
+        return store
+
+    def _snapshot_mapping(self):
+        from test_acceptance_matrix import FakeMapping as AcceptanceFakeMapping
+
+        class SnapshotMapping(AcceptanceFakeMapping):
+            def __init__(self):
+                super().__init__()
+                self.snapshot = [
+                    {
+                        "real_id": "1234567",
+                        "virtual_id": "ghost-user-remote",
+                        "username": "",
+                    }
+                ]
+
+            async def fetch_snapshot(self):
+                return {"mappings": self.snapshot, "count": len(self.snapshot)}
+
+        return SnapshotMapping()
+
+    def _invoke(self, text):
+        from types import SimpleNamespace
+
+        async def finish(value=None, *a, **k):
+            raise FinishSignal(value)
+
+        matcher = SimpleNamespace(finish=finish)
+        return run(
+            capture_handler(
+                matcher,
+                qbind.handle_personal_mapping_resync,
+                SimpleNamespace(),
+                matcher,
+                BatchArg(text),
+            )
+        )
+
+    def test_reconcile_preview_lists_residual(self):
+        self._seed_revoked()
+        mapping = self._snapshot_mapping()
+        qbind.set_mapping_client(mapping)
+        report = self._invoke("对账")
+        self.assertIn("远端残留 1 条", report)
+        self.assertIn("批量重同步用户映射 对账 执行", report)
+        self.assertEqual(mapping.clear_calls, [])
+
+    def test_reconcile_execute_clears_and_audits(self):
+        store = self._seed_revoked()
+        del store
+        mapping = self._snapshot_mapping()
+        qbind.set_mapping_client(mapping)
+        report = self._invoke("对账 执行")
+        self.assertIn("补清 1 条", report)
+        self.assertEqual(mapping.clear_calls, ["1234567"])
+        audits = qbind.get_store().list_audit(limit=50)
+        self.assertTrue(
+            any(row["event_type"] == "personal.reconciled" for row in audits)
+        )
+
+    def test_reconcile_degrades_without_snapshot(self):
+        qbind.set_mapping_client(self.mapping)  # 无 fetch_snapshot 的旧 fake
+
+        report = self._invoke("对账")
+        self.assertIn("远端快照暂不可用", report)
+
+
+class GroupFlowBase(AcceptanceBase):
+    def group_event(self, user_id: str, role: str, group_id="virtual-group-1"):
+        event = FakeEvent(user_id, group_id=group_id, role=role)
+        event.message_type = "group"
+        return event
+
+
+class TestGroupCancelMatrix(GroupFlowBase):
+    def _pending_request(self, actor: str):
+        return qbind.get_store().create_confirmation(
+            request_kind="group_bind",
+            bot_scope="bot-a",
+            actor_user_id=actor,
+            external_group_id="virtual-group-1",
+            candidate_id="9876543",
+            ttl_seconds=300,
+        )
+
+    def _invoke_cancel(self, event, token: str):
+        return run(
+            capture_handler(
+                group.qgcancel, group.qgcancel_handler, event, PlainArg(token)
+            )
+        )
+
+    def test_owner_can_supersede_admin_request_with_audit(self):
+        request = self._pending_request("admin-1")
+        message = self._invoke_cancel(self.group_event("owner-1", "owner"), request.request_id)
+        self.assertIn("已撤销", message)
+        canceled = qbind.get_store().get_confirmation(request.request_id)
+        self.assertEqual(canceled.status, qbind.storage.REQUEST_CANCELED)
+        self.assertEqual(canceled.result_code, "operator_canceled")
+        audits = qbind.get_store().list_audit(limit=50)
+        self.assertTrue(
+            any(row["event_type"] == "group.request_superseded" for row in audits)
+        )
+
+    def test_admin_cannot_supersede_under_owner_only_default(self):
+        request = self._pending_request("owner-1")
+        message = self._invoke_cancel(self.group_event("admin-2", "admin"), request.request_id)
+        self.assertIn("没有操作权限", message)
+        kept = qbind.get_store().get_confirmation(request.request_id)
+        self.assertEqual(kept.status, qbind.storage.REQUEST_PENDING)
+
+    def test_member_cannot_supersede(self):
+        request = self._pending_request("admin-1")
+        message = self._invoke_cancel(self.group_event("member-1", "member"), request.request_id)
+        self.assertIn("没有操作权限", message)
+
+    def test_operator_can_cancel_own_request(self):
+        request = self._pending_request("admin-1")
+        message = self._invoke_cancel(self.group_event("admin-1", "admin"), request.request_id)
+        self.assertIn("已取消", message)
+
+
+class TestRebindPureHelpers(unittest.TestCase):
+    def test_release_remote_three_states(self):
+        class OkClient:
+            def __init__(self):
+                self.calls = []
+
+            async def unbind_mapping(self, anchor):
+                self.calls.append(anchor)
+
+        client = OkClient()
+        self.assertEqual(run(rebind.release_remote(client, anchor="1234567")), rebind.RELEASE_CLEANED)
+        self.assertEqual(client.calls, ["1234567"])
+
+        class MissingClient:
+            async def unbind_mapping(self, anchor):
+                raise GensokyoMappingMissingError("不存在:1", virtual_id="1")
+
+        self.assertEqual(
+            run(rebind.release_remote(MissingClient(), anchor="1")),
+            rebind.RELEASE_CLEANED,
+        )
+
+        class RefusedClient:
+            async def unbind_mapping(self, anchor):
+                raise GensokyoMappingError("bad request", retryable=False)
+
+        self.assertEqual(
+            run(rebind.release_remote(RefusedClient(), anchor="1")),
+            rebind.RELEASE_REFUSED,
+        )
+
+        class UnknownClient:
+            async def unbind_mapping(self, anchor):
+                raise GensokyoMappingError("timeout", retryable=True)
+
+        self.assertEqual(
+            run(rebind.release_remote(UnknownClient(), anchor="1")),
+            rebind.RELEASE_UNKNOWN,
+        )
+        self.assertEqual(
+            run(rebind.release_remote(OkClient(), anchor=None)),
+            rebind.RELEASE_REFUSED,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

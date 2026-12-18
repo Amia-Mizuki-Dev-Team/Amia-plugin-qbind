@@ -170,7 +170,14 @@ class TestPersonalSyncState(SyncStateBase):
         self.bump_personal_version()
         run(qbind.sync_verified_personal_mapping("bot-a", "user-a"))
 
-        self.assertEqual(self.mapping.set_calls, [("user-a", "1234567")] * 2)
+        self.assertEqual(
+            self.mapping.set_calls,
+            [
+                ("user-a", "1234567"),
+                # 行锚迁移语义：第二次 type=5 的 old 必须是上次写入的 real（12 黑板 Q1）。
+                ("1234567", "1234567"),
+            ],
+        )
         state = self.store.get_gsk_sync("bot-a", "user-a", PERSONAL_KIND)
         self.assertEqual(state.local_version, self.store.get_personal(*PERSONAL_ROW).version)
 

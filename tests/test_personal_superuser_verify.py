@@ -189,7 +189,7 @@ class TestSuccessfulPromotion(PersonalVerifyBase):
         with patch.object(qbind, "sync_verified_personal_mapping", sync):
             message = self.invoke(self.operator_event())
 
-        self.assertIn("本地已验证，GSK 个人映射同步失败", message)
+        self.assertIn("本地已验证，远端个人映射同步失败", message)
         self.assertNotIn("个人绑定验证失败", message)
         record = self.store().get_personal(SCOPE, TARGET)
         self.assertEqual(record.binding_status, PERSONAL_VERIFIED)
@@ -220,7 +220,7 @@ class TestSuccessfulPromotion(PersonalVerifyBase):
             message = self.invoke(self.operator_event(VIRTUAL_GROUP))
 
         pair.assert_awaited_once_with(SCOPE, TARGET, VIRTUAL_GROUP)
-        self.assertIn("GSK 成对映射同步失败", message)
+        self.assertIn("远端成对映射同步失败", message)
         record = self.store().get_personal(SCOPE, TARGET)
         self.assertEqual(record.binding_status, PERSONAL_VERIFIED)
 
@@ -442,7 +442,7 @@ class TestSyncFailureReporting(PersonalVerifyBase):
         with patch.object(qbind, "sync_verified_personal_mapping", sync):
             message = self.invoke(self.operator_event())
 
-        self.assertIn("GSK 跨 Bot 映射冲突", message)
+        self.assertIn("远端映射存在跨 Bot 冲突", message)
         self.assertIn("人工对账", message)
         self.assertNotIn("可稍后重试", message)
         record = self.store().get_personal(SCOPE, TARGET)

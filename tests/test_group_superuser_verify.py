@@ -320,7 +320,7 @@ class TestSuperuserVerify(SuperuserVerifyBase):
         with patch.object(qbind, "sync_verified_pair", sync):
             message = self.invoke(self.operator_event())
 
-        self.assertIn("GSK 成对映射同步失败", message)
+        self.assertIn("远端成对映射同步失败", message)
         record = self.store().get_group(SCOPE, VIRTUAL)
         self.assertEqual(record.binding_status, "verified")
         self.assertEqual(record.verification_source, "qbind:superuser")

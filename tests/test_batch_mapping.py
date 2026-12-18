@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import unittest
 from types import SimpleNamespace
 
 from test_acceptance_matrix import (
@@ -87,7 +86,8 @@ class TestPersonalMappingBatch(AcceptanceBase):
 
         result = self.invoke()
 
-        self.assertIn("待同步 2 条", result)
+        # 政策②（verified-only）：declared 行不进入批量同步。
+        self.assertIn("待同步 1 条", result)
         self.assertEqual(self.spy.calls, [])
         self.assertEqual(self.spy.group_calls, [])
 
@@ -116,7 +116,7 @@ class TestPersonalMappingBatch(AcceptanceBase):
         self.assertEqual(self.spy.group_calls, [])
 
     def test_unbind_pending_identical_cross_bot_pair_is_not_a_conflict(self):
-        self.add("bot-a", "same-virtual", "same-qq")
+        self.add("bot-a", "same-virtual", "same-qq", verified=True)
         self.add("bot-b", "same-virtual", "same-qq")
         qbind.get_store().mark_personal_unbind_pending(
             bot_scope="bot-b", external_user_id="same-virtual"
@@ -129,8 +129,8 @@ class TestPersonalMappingBatch(AcceptanceBase):
         self.assertNotIn("映射冲突", result)
 
     def test_identical_cross_bot_pairs_are_synced_once(self):
-        self.add("bot-a", "same-virtual", "same-qq")
-        self.add("bot-b", "same-virtual", "same-qq")
+        self.add("bot-a", "same-virtual", "same-qq", verified=True)
+        self.add("bot-b", "same-virtual", "same-qq", verified=True)
 
         result = self.invoke("执行")
 
@@ -157,23 +157,22 @@ class TestPersonalMappingBatch(AcceptanceBase):
 
         result = self.invoke("执行")
 
+        # 政策②：仅 verified 行会被同步；declared/unbind_pending/revoked 都不写。
         self.assertEqual(
             self.spy.calls,
             [
-                ("active-virtual", "active-qq"),
                 ("verified-virtual", "verified-qq"),
             ],
         )
-        self.assertIn("成功 2 条", result)
+        self.assertIn("成功 1 条", result)
         self.assertEqual(self.spy.group_calls, [])
 
     def test_failure_aggregates_without_leaking_identifiers_or_exception(self):
         secret_virtual, secret_qq, secret_error = "secret-virtual-921", "secret-qq-842", "secret-backend-error"
-        self.add("bot-a", secret_virtual, secret_qq)
-        self.add("bot-b", "good-virtual", "good-qq")
+        self.add("bot-a", secret_virtual, secret_qq, verified=True)
+        self.add("bot-b", "good-virtual", "good-qq", verified=True)
         self.spy.failures.add((secret_virtual, secret_qq))
         # Ensure the exception text itself contains sensitive values.
-        original_set = self.spy.set_personal_mapping
 
         async def failing_set(virtual_user_id, real_qq):
             pair = (str(virtual_user_id), str(real_qq))

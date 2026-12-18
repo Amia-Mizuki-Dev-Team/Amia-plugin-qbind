@@ -36,7 +36,7 @@ class FakeHttpClient:
     async def __aexit__(self, *unused_args):
         return None
 
-    async def get(self, url, *, params):
+    async def get(self, url, *, params, headers=None):
         self.calls.append((url, params))
         return self.response
 
@@ -126,7 +126,8 @@ class TestGensokyoGroupVerification(unittest.TestCase):
             event=object(),
         )
         result = asyncio.run(verifier.verify(context, object()))
-        self.assertEqual(result.status, "verified")
+        # 政策（6741305）：type=11 只做一致性核对，永不经由它 verified。
+        self.assertEqual(result.status, "pending")
         self.assertEqual(client.calls, [("10001", "virtual-user-1")])
 
     def test_type11_pair_match_promotes_group_binding(self):
@@ -143,7 +144,7 @@ class TestGensokyoGroupVerification(unittest.TestCase):
             event=object(),
         )
         result = asyncio.run(verifier.verify(context, object()))
-        self.assertEqual(result.status, "verified")
+        self.assertEqual(result.status, "pending")
         self.assertEqual(client.calls, [("10001", "virtual-user-1")])
 
     def test_type11_pair_match_completes_qgroupbind_transition(self):
@@ -180,8 +181,9 @@ class TestGensokyoGroupVerification(unittest.TestCase):
             )
         finally:
             group.set_group_verifier(previous)
-        self.assertIn("已经完成", message)
-        self.assertEqual(qbind.get_real_group("10001", "bot-a"), "9876543")
+        # type=11 一致性核对不再放行：请求记录保留、群号仍待可信来源审核。
+        self.assertIn("仍待可信来源审核", message)
+        self.assertIsNone(qbind.get_real_group("10001", "bot-a"))
 
     def test_default_group_confirm_saves_local_declaration_without_type5(self):
         client = FakeGroupMappingClient()
@@ -217,7 +219,8 @@ class TestGensokyoGroupVerification(unittest.TestCase):
             group.set_group_verifier(previous)
         self.assertIn("已保存", message)
         self.assertEqual(client.set_calls, [])
-        self.assertEqual(qbind.get_real_group("10001", "bot-a"), "9876543")
+        # 政策①：declared 群行在任何模式下都不对外暴露为群号。
+        self.assertIsNone(qbind.get_real_group("10001", "bot-a"))
         self.assertEqual(
             qbind.get_store().get_group("bot-a", "10001").verification_source,
             "qgroupbind:declared",
@@ -225,14 +228,13 @@ class TestGensokyoGroupVerification(unittest.TestCase):
         resolution = asyncio.run(
             group.resolve_group_identity("bot-a", "10001")
         )
-        self.assertEqual(resolution.canonical_group_id, "9876543")
+        self.assertIsNone(resolution.canonical_group_id)
         self.assertEqual(resolution.verification_status, "declared")
         self.assertFalse(resolution.verified)
-        self.assertEqual(
+        self.assertIsNone(
             asyncio.run(
                 group.GroupIdentityResolver().get_real_group("bot-a", "10001")
-            ),
-            "9876543",
+            )
         )
         context = asyncio.run(
             qbind.resolve_context_identity(
@@ -241,7 +243,7 @@ class TestGensokyoGroupVerification(unittest.TestCase):
                 group_id="10001",
             )
         )
-        self.assertEqual(context["canonical_group_id"], "9876543")
+        self.assertIsNone(context["canonical_group_id"])
         self.assertEqual(context["group_verification_status"], "declared")
         self.assertIsNone(
             qbind.get_real_group("10001", "bot-a", verified_only=True)
@@ -296,7 +298,7 @@ class TestGensokyoGroupVerification(unittest.TestCase):
         )
         result = asyncio.run(verifier.verify(context, object()))
         self.assertEqual(result.status, "pending")
-        self.assertIn("backend unavailable", result.reason)
+        self.assertIn("暂不可用", result.reason)
 
 
 if __name__ == "__main__":

@@ -1,17 +1,14 @@
-"""Canonical-owner takeover behaviour for personal QBind bindings.
+"""Canonical-owner takeover behaviour for personal QBind bindings (Phase 2).
 
-These tests pin the ``confirm_bind`` branch that runs when the requested QQ
-number is already claimed inside the same Bot namespace:
-
-* an existing *verified* owner can be displaced only by passing the QQ mailbox
-  challenge, and the takeover creates no ``qbind:qq_email_alias`` row;
-* a *declared* / *unbind_pending* owner blocks the request outright;
-* local declaration mode (email verification disabled) never sends mail.
+邮箱证明通过后自动顶替：旧行 revoked、新行 verified、replacement_events 落审计链；
+declared / unbind_pending 占用者默认可接管（政策④⑤，可关）；
+legacy 无邮箱模式仍拒绝接管。
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -75,12 +72,13 @@ class FakeSender:
 class FakeMapping:
     def __init__(self):
         self.personal_set_calls: list[tuple[str, str]] = []
+        self.personal_clear_calls: list[str] = []
 
     async def set_personal_mapping(self, virtual_user_id, real_qq):
         self.personal_set_calls.append((str(virtual_user_id), str(real_qq)))
 
     async def clear_personal_mapping(self, virtual_user_id):
-        return None
+        self.personal_clear_calls.append(str(virtual_user_id))
 
     async def set_group_mapping(self, virtual_group_id, real_group_id):
         return None
@@ -117,6 +115,13 @@ class TakeoverBase(unittest.TestCase):
         self.original_email_service = qbind._email_service
         self.original_mapping = qbind._mapping_client
         self.original_markdown = qbind.USE_MARKDOWN
+        self.env_backup = {
+            key: os.environ.get(key)
+            for key in (
+                "QBIND_TAKEOVER_DECLARED",
+                "QBIND_TAKEOVER_UNBIND_PENDING",
+            )
+        }
         qbind.configure_storage(root / "qbind.sqlite3", root / "binds.json")
         qbind.USE_MARKDOWN = False
         qbind._last_cmd_time.clear()
@@ -126,6 +131,11 @@ class TakeoverBase(unittest.TestCase):
         qbind.set_email_service(self.build_service(required=self.email_required))
 
     def tearDown(self):
+        for key, value in self.env_backup.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
         qbind.set_email_service(self.original_email_service)
         qbind.set_mapping_client(self.original_mapping)
         qbind.USE_MARKDOWN = self.original_markdown
@@ -151,7 +161,7 @@ class TakeoverBase(unittest.TestCase):
         )
 
     # -- flow helpers -----------------------------------------------------
-    def seed_owner(self, *, verified: bool = True) -> None:
+    def seed_owner(self, *, status: str = "verified") -> None:
         store = qbind.get_store()
         store.declare_personal(
             bot_scope=SCOPE,
@@ -160,12 +170,32 @@ class TakeoverBase(unittest.TestCase):
             bound_by_user_id=OWNER,
             verification_source="test:seed",
         )
-        if verified:
+        if status != "declared":
             store.verify_personal(
                 bot_scope=SCOPE,
                 external_user_id=OWNER,
                 verified_by=OWNER,
                 verification_source="qbind:qq_email",
+            )
+        if status == "unbind_pending":
+            store.mark_personal_unbind_pending(
+                bot_scope=SCOPE, external_user_id=OWNER
+            )
+        if status in {"verified", "unbind_pending"}:
+            # 顶替前的远端行锚回填模拟（verified 行历史上已同步成功）。
+            record = store.get_personal(SCOPE, OWNER)
+            store.record_gsk_sync(
+                bot_scope=SCOPE,
+                external_id=OWNER,
+                mapping_kind="personal",
+                canonical_id=QQ,
+                local_version=record.version,
+            )
+            store.set_remote_anchor(
+                bot_scope=SCOPE,
+                external_id=OWNER,
+                mapping_kind="personal",
+                anchor=QQ,
             )
 
     def start_request(self, user_id: str = INTRUDER):
@@ -251,20 +281,33 @@ class TestVerifiedOwnerTakeover(TakeoverBase):
     def test_correct_code_transfers_canonical_without_event_alias(self):
         self.seed_owner()
         self.confirm()
+        before_sets = len(self.mapping.personal_set_calls)
 
         message = self.submit_code(self.sender.messages[-1]["code"])
 
-        self.assertIn("个人 QQ 绑定已完成", message)
+        self.assertIn("转移完成", message)
+        self.assertIn(QQ[:2] + "∗", message)
         self.assertEqual(qbind.get_binding_status(INTRUDER, SCOPE), "verified")
         self.assertEqual(qbind.get_verified_qq(INTRUDER, SCOPE), QQ)
         self.assertEqual(self.alias_row_count(), 0)
+        owner = qbind.get_store().get_personal(SCOPE, OWNER)
+        self.assertEqual(owner.binding_status, "revoked")
+        # 行锚迁移：旧行按锚置零，新行第二次 type=5 的 old 必须是新值来源。
+        self.assertEqual(self.mapping.personal_clear_calls, [QQ])
         self.assertEqual(
-            self.scalar(
-                "SELECT COUNT(*) FROM personal_bindings WHERE external_user_id = ?",
-                (QQ,),
-            ),
-            0,
+            self.mapping.personal_set_calls[before_sets:],
+            [(INTRUDER, QQ)],
         )
+        # 审计链：replacement_events 记录了去向与凭据。
+        events = qbind.get_store().get_replacement_events(
+            bot_scope=SCOPE, canonical_user_id=QQ
+        )
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].old_external_user_id, OWNER)
+        self.assertEqual(events[0].old_binding_status, "verified")
+        self.assertEqual(events[0].new_external_user_id, INTRUDER)
+        self.assertEqual(events[0].remote_action, "cleared")
+        self.assertTrue(events[0].email_challenge_id)
         self.assertEqual(
             self.scalar(
                 "SELECT COUNT(*) FROM email_challenges WHERE status = ?",
@@ -272,25 +315,73 @@ class TestVerifiedOwnerTakeover(TakeoverBase):
             ),
             1,
         )
+
+    def test_takeover_aborts_when_remote_release_refused(self):
+        self.seed_owner()
+        self.confirm()
+
+        class RefusingMapping(FakeMapping):
+            async def clear_personal_mapping(self, virtual_user_id):
+                from src.plugins.qbind.gensokyo import GensokyoMappingError
+
+                self.personal_clear_calls.append(str(virtual_user_id))
+                raise GensokyoMappingError("server refused", retryable=False)
+
+        refusing = RefusingMapping()
+        qbind.set_mapping_client(refusing)
+        message = self.submit_code(self.sender.messages[-1]["code"])
+
+        # C-07：远端拒绝顶替 → 本地不改动、验证码仍有效。
+        self.assertIn("这次转移没执行", message)
+        self.assertEqual(qbind.get_binding_status(INTRUDER, SCOPE), "unbound")
         owner = qbind.get_store().get_personal(SCOPE, OWNER)
-        self.assertIsNotNone(owner)
         self.assertEqual(owner.binding_status, "verified")
 
 
-class TestDeclaredOwnerBlocksTakeover(TakeoverBase):
-    def test_declared_owner_blocks_takeover_without_sending_mail(self):
-        self.seed_owner(verified=False)
-        before = self.personal_row_count()
+class TestDeclaredOwnerTakeover(TakeoverBase):
+    def test_declared_owner_is_taken_over_by_mailbox_proof(self):
+        # 政策④默认：declared 从未证明所有权，邮箱验证即可覆盖。
+        self.seed_owner(status="declared")
 
         message = self.confirm()
 
-        self.assertIn("该 QQ 号正被其他会话身份占用", message)
-        self.assertIn("占用方尚未完成验证", message)
-        self.assertNotIn("qbindcode", message)
+        self.assertIn("需验证归属", message)
+        self.assertEqual(len(self.sender.messages), 1)
+
+        message = self.submit_code(self.sender.messages[-1]["code"])
+        self.assertIn("转移完成", message)
+        self.assertEqual(
+            qbind.get_store().get_personal(SCOPE, OWNER).binding_status, "revoked"
+        )
+        self.assertEqual(self.mapping.personal_clear_calls, [])
+
+    def test_declared_takeover_blocked_when_policy_switched_off(self):
+        os.environ["QBIND_TAKEOVER_DECLARED"] = "false"
+        self.seed_owner(status="declared")
+
+        # 政策关闭后 bind 一拍即拒：不再创建确认请求，也不发邮件。
+        message = run(
+            capture_handler(
+                qbind.bind, qbind.bind_handler, FakeEvent(INTRUDER), None, PlainArg(QQ)
+            )
+        )
+
+        self.assertIn("正被其他会话身份占用", message)
         self.assertEqual(self.sender.messages, [])
-        self.assertEqual(self.pending_challenge_count(), 0)
-        self.assertEqual(self.personal_row_count(), before)
         self.assertIsNone(qbind.get_store().get_personal(SCOPE, INTRUDER))
+
+    def test_unbind_pending_takeover_blocked_when_policy_switched_off(self):
+        os.environ["QBIND_TAKEOVER_UNBIND_PENDING"] = "false"
+        self.seed_owner(status="unbind_pending")
+
+        message = run(
+            capture_handler(
+                qbind.bind, qbind.bind_handler, FakeEvent(INTRUDER), None, PlainArg(QQ)
+            )
+        )
+
+        self.assertIn("正被其他会话身份占用", message)
+        self.assertEqual(self.sender.messages, [])
 
 
 class TestLocalDeclarationModeTakeover(TakeoverBase):

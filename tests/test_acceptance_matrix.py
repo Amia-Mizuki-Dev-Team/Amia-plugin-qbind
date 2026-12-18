@@ -635,11 +635,12 @@ class TestPersonalAcceptance(AcceptanceBase):
             )
         )
 
-        self.assertIn("已声明", message)
+        self.assertIn("本地声明", message)
         record = qbind.get_store().get_personal("bot-a", user_id)
         self.assertEqual(record.canonical_user_id, user_id)
         self.assertEqual(record.binding_status, "declared")
-        self.assertEqual(self.mapping.set_calls, [(user_id, user_id)])
+        # 政策（6741305）：declared 不写 GSK。
+        self.assertEqual(self.mapping.set_calls, [])
         self.assertIsNone(qbind.get_verified_qq(user_id, "bot-a"))
         self.assertIsNone(qbind.get_verified_qq(user_id, "bot-b"))
 
@@ -728,8 +729,9 @@ class TestPersonalAcceptance(AcceptanceBase):
             )
         )
 
-        self.assertIn("已声明", str(message))
-        self.assertEqual(self.mapping.set_calls, [(virtual_user_id, canonical_qq)])
+        self.assertIn("本地声明", str(message))
+        # 跨 Bot 同 pair 可复用声明；declared 阶段不写远端。
+        self.assertEqual(self.mapping.set_calls, [])
         record = qbind.get_store().get_personal("bot-b", virtual_user_id)
         self.assertEqual(record.canonical_user_id, canonical_qq)
         self.assertEqual(record.binding_status, "declared")
@@ -778,7 +780,8 @@ class TestPersonalAcceptance(AcceptanceBase):
                 )
             )
 
-        self.assertEqual(self.mapping.set_calls, [(virtual_user_id, canonical_qq)])
+        # declared 不写远端，失败场景也不再有「远端先写+回滚」补偿。
+        self.assertEqual(self.mapping.set_calls, [])
         self.assertEqual(self.mapping.clear_calls, [])
         record = store.get_personal("bot-a", virtual_user_id)
         self.assertEqual(record.canonical_user_id, canonical_qq)
@@ -812,8 +815,9 @@ class TestPersonalAcceptance(AcceptanceBase):
                 PlainArg(request.request_id),
             )
         )
-        self.assertIn("已声明", message)
-        self.assertEqual(self.mapping.set_calls, [("890779556", "2338680148")])
+        self.assertIn("本地声明", message)
+        # 政策（6741305）：declared 不写 GSK；verified 由 qbindverify 提升。
+        self.assertEqual(self.mapping.set_calls, [])
         self.assertEqual(
             qbind.get_store().get_personal("bot-a", "890779556").verification_source,
             "qbind:declared",
@@ -906,10 +910,10 @@ class TestPersonalAcceptance(AcceptanceBase):
             )
         )
 
-        self.assertIn("映射同步失败", message)
-        self.assertIn("remote unavailable", message)
+        self.assertIn("仍为声明状态", message)
         self.assertNotIn("映射已同步", message)
-        self.assertEqual(self.mapping.set_calls, [("890779556", "2338680148")])
+        # declared 不写 GSK（6741305）：注入的 set_error 根本不会被触发。
+        self.assertEqual(self.mapping.set_calls, [])
         self.assertEqual(
             qbind.get_binding_status("890779556", "bot-a"), qbind.storage.PERSONAL_DECLARED
         )
@@ -943,9 +947,10 @@ class TestPersonalAcceptance(AcceptanceBase):
         finally:
             store.declare_personal = original_declare
 
-        self.assertIn("失败", message)
-        self.assertEqual(self.mapping.set_calls, [("virtual-user-1", "2338680148")])
-        self.assertEqual(self.mapping.clear_calls, ["virtual-user-1"])
+        self.assertIn("未完成", message)
+        # declared 路径不再先写远端再回滚：本地保存失败时零远端调用。
+        self.assertEqual(self.mapping.set_calls, [])
+        self.assertEqual(self.mapping.clear_calls, [])
         self.assertIsNone(store.get_personal("bot-a", "virtual-user-1"))
 
     def test_10_1_invalid_qq_format_is_rejected(self):
@@ -991,7 +996,8 @@ class TestPersonalAcceptance(AcceptanceBase):
                 PlainArg("1234568"),
             )
         )
-        self.assertIn("已经存在已验证", message)
+        self.assertIn("你已绑定 QQ", message)
+        self.assertIn("qunbind", message)
         self.assertEqual(self.mapping.set_calls, [])
 
     def test_personal_unbind_confirmation_is_markdown_with_user_button(self):
@@ -1179,7 +1185,7 @@ class TestPersonalAcceptance(AcceptanceBase):
         self.assertEqual(result.status, qbind.storage.REQUEST_FAILED)
         self.assertEqual(self.mapping.set_calls, [])
 
-    def test_10_1_gensokyo_mapping_failure_prevents_successful_declaration(self):
+    def test_10_1_declaration_never_touches_remote_mapping(self):
         self.mapping.set_error = GensokyoMappingError("timeout", retryable=True)
         request = qbind.get_store().create_confirmation(
             request_kind="personal_bind",
@@ -1198,12 +1204,14 @@ class TestPersonalAcceptance(AcceptanceBase):
                 PlainArg(request.request_id),
             )
         )
-        self.assertIn("映射更新失败", message)
+        # 政策（6741305）：declared 不写远端，远端故障不影响本地声明落库。
+        self.assertIn("本地声明", message)
         result = qbind.get_store().get_confirmation(request.request_id)
-        self.assertEqual(result.result_code, "failed")
-        self.assertEqual(result.status, qbind.storage.REQUEST_FAILED)
-        self.assertIsNone(qbind.get_real_qq("user-a", "bot-a"))
-        self.assertEqual(self.mapping.set_calls, [("user-a", "1234567")])
+        self.assertEqual(result.result_code, "declared")
+        self.assertEqual(self.mapping.set_calls, [])
+        self.assertEqual(
+            qbind.get_real_qq("user-a", "bot-a"), "1234567"
+        )
 
     def test_10_1_pending_reference_blocks_compensation_clear(self):
         store = qbind.get_store()
@@ -1240,8 +1248,9 @@ class TestPersonalAcceptance(AcceptanceBase):
                 )
             )
 
-        self.assertIn("失败", message)
-        self.assertEqual(self.mapping.set_calls, [("user-a", "1234567")])
+        self.assertIn("未完成", message)
+        # declared 不写远端；补偿场景随 6741305 政策退役，pending 行保持不动。
+        self.assertEqual(self.mapping.set_calls, [])
         self.assertEqual(self.mapping.clear_calls, [])
         self.assertIsNone(store.get_personal("bot-a", "user-a"))
         self.assertEqual(
@@ -1413,7 +1422,7 @@ class TestGroupAcceptance(AcceptanceBase):
                 PlainArg("9876544"),
             )
         )
-        self.assertIn("只有当前群主/管理员", message)
+        self.assertIn("需要群主或群管理员身份", message)
         self.assertIsNone(
             qbind.get_store().find_confirmation(
                 request_kind="group_bind",
@@ -1489,7 +1498,7 @@ class TestGroupAcceptance(AcceptanceBase):
                 PlainArg("9876544"),
             )
         )
-        self.assertIn("只有当前群主/管理员或 Bot SUPERUSER", message)
+        self.assertIn("需要群主或群管理员身份", message)
         self.assertIsNone(
             store.find_confirmation(
                 request_kind="group_bind",
@@ -1730,6 +1739,30 @@ class TestGroupAcceptance(AcceptanceBase):
             group_name="Test",
             bound_by_user_id="admin-1",
             verified_by="trusted-reviewer",
+            verification_source="test",
+        )
+        # 政策①（双 verified 强制）：只有群 verified 不够——
+        store = qbind.get_store()
+        self.assertFalse(
+            run(
+                group.ensure_group_bound(
+                    FakeEvent("member-0", group_id="virtual-group-1", role="member"),
+                    FakeBot(),
+                )
+            )
+        )
+        # 成员个人也 verified 且成对远端同步成功后才放行。
+        store.declare_personal(
+            bot_scope="bot-a",
+            external_user_id="member-1",
+            canonical_user_id="7654321",
+            bound_by_user_id="member-1",
+            verification_source="test",
+        )
+        store.verify_personal(
+            bot_scope="bot-a",
+            external_user_id="member-1",
+            verified_by="member-1",
             verification_source="test",
         )
         self.assertTrue(

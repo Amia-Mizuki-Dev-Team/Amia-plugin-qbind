@@ -147,7 +147,9 @@ class TestQbind(unittest.TestCase):
                 self_id="bot-a", user_id="user-1", group_id="virtual-group-1"
             )
         )
-        self.assertEqual(context["canonical_user_id"], "1234567")
+        # 政策①（strict 配对）：群未 verified 时整个群上下文不回任一 canonical，
+        # 个人状态单列保持 verified 事实。
+        self.assertIsNone(context["canonical_user_id"])
         self.assertEqual(context["user_verification_status"], "verified")
         self.assertIsNone(context["canonical_group_id"])
         self.assertEqual(context["group_verification_status"], "pending_verification")

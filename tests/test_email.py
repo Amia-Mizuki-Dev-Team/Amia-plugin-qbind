@@ -334,6 +334,7 @@ class TestEmailVerification(unittest.TestCase):
     def test_same_id_requires_email_code_before_verification(self):
         user_id = "1234567"
         event = FakeEvent(user_id)
+        # 两拍化：无占用时 qbind 直接发码，不再创建 confirmation。
         message = run(
             capture_handler(
                 qbind.bind,
@@ -343,28 +344,15 @@ class TestEmailVerification(unittest.TestCase):
                 PlainArg(user_id),
             )
         )
-        self.assertIn("确认", message)
-        self.assertIsNone(qbind.get_verified_qq(user_id, "bot-a"))
-        self.assertIsNone(qbind.get_verified_qq(user_id, "bot-b"))
-
-        request = qbind.get_store().find_confirmation(
-            request_kind="personal_bind",
-            bot_scope="bot-a",
-            actor_user_id=user_id,
-            external_user_id=user_id,
-        )
-        self.assertIsNotNone(request)
-        message = run(
-            capture_handler(
-                qbind.confirm,
-                qbind.confirm_handler,
-                event,
-                FakeBot(),
-                PlainArg(request.request_id),
+        self.assertIn("验证码已发到绑定 QQ 的邮箱", message)
+        self.assertIsNone(
+            qbind.get_store().find_confirmation(
+                request_kind="personal_bind",
+                bot_scope="bot-a",
+                actor_user_id=user_id,
+                external_user_id=user_id,
             )
         )
-        self.assertIn("邮箱验证已发起", message)
-        self.assertEqual(self.sender.messages[-1]["recipient"], f"{user_id}@qq.com")
         self.assertIsNone(qbind.get_verified_qq(user_id, "bot-a"))
         self.assertIsNone(qbind.get_verified_qq(user_id, "bot-b"))
 
@@ -423,7 +411,7 @@ class TestEmailVerification(unittest.TestCase):
                 )
             )
 
-        self.assertIn("个人映射冲突", str(message))
+        self.assertIn("已绑定在另一个 Bot", str(message))
         self.assertNotIn(virtual_user_id, str(message))
         self.assertNotIn(qq_a, str(message))
         self.assertNotIn(qq_b, str(message))
@@ -471,7 +459,7 @@ class TestEmailVerification(unittest.TestCase):
                 )
             )
 
-        self.assertIn("个人映射冲突", str(message))
+        self.assertIn("已绑定在另一个 Bot", str(message))
         for identifier in (user_id, qq_a, qq_b):
             self.assertNotIn(identifier, str(message))
         mapping.set_personal_mapping.assert_not_awaited()
@@ -494,6 +482,8 @@ class TestEmailVerification(unittest.TestCase):
         mapping.set_group_mapping = unittest.mock.AsyncMock()
         mapping.clear_group_mapping = unittest.mock.AsyncMock()
         with patch.object(qbind, "_mapping_client", mapping):
+            # #19 修 fake：门禁与同步全程必须在 patch 范围内，
+            # 否则 ensure_context_bound 会打向真实 GSK 端口（环境耦合）。
             message = run(
                 capture_handler(
                     qbind.qbindcode,
@@ -502,12 +492,12 @@ class TestEmailVerification(unittest.TestCase):
                     PlainArg(self.sender.messages[-1]["code"]),
                 )
             )
-        self.assertTrue(run(qbind.ensure_context_bound(event, FakeBot())))
-        other_bot_event = FakeEvent(user_id)
-        other_bot_event.self_id = "bot-b"
-        self.assertFalse(
-            run(qbind.ensure_context_bound(other_bot_event, FakeBot()))
-        )
+            self.assertTrue(run(qbind.ensure_context_bound(event, FakeBot())))
+            other_bot_event = FakeEvent(user_id)
+            other_bot_event.self_id = "bot-b"
+            self.assertFalse(
+                run(qbind.ensure_context_bound(other_bot_event, FakeBot()))
+            )
         self.assertIn("完成邮箱认证", message)
         mapping.set_personal_mapping.assert_awaited_once_with(user_id, "1234567")
         mapping.set_group_mapping.assert_not_awaited()
@@ -534,7 +524,7 @@ class TestEmailVerification(unittest.TestCase):
                 qbind.qbindcode, qbind.qbindcode_handler, FakeEvent(user_id),
                 PlainArg(self.sender.messages[-1]["code"]),
             ))
-        self.assertIn("同步至 GSK", message)
+        self.assertIn("已完成邮箱认证", message)
         mapping.set_personal_mapping.assert_awaited_once_with(user_id, "1234567")
         mapping.set_group_mapping.assert_not_awaited()
         mapping.clear_group_mapping.assert_not_awaited()
@@ -556,10 +546,9 @@ class TestEmailVerification(unittest.TestCase):
                 qbind.qbindcode, qbind.qbindcode_handler, FakeEvent(user_id),
                 PlainArg(self.sender.messages[-1]["code"]),
             ))
-        self.assertIn("GSK 同步失败", message)
-        self.assertIn("本地绑定已验证", message)
-        self.assertIn("尚未同步", message)
-        self.assertNotIn("已同步", message)
+        self.assertIn("远端映射同步失败", message)
+        self.assertIn("本地验证已通过", message)
+        self.assertNotIn("已同步至", message)
         self.assertNotIn(user_id, str(message))
         self.assertNotIn("1234567", str(message))
         record = qbind.get_store().get_personal("bot-a", user_id)
@@ -572,7 +561,7 @@ class TestEmailVerification(unittest.TestCase):
                 qbind.qbindcode, qbind.qbindcode_handler, FakeEvent(user_id),
                 PlainArg(self.sender.messages[-1]["code"]),
             ))
-        self.assertIn("已同步至 GSK", retry_message)
+        self.assertIn("远端映射已同步", retry_message)
         self.assertEqual(
             mapping.set_personal_mapping.await_args_list,
             [
@@ -600,7 +589,7 @@ class TestEmailVerification(unittest.TestCase):
             qbind.qbindcode, qbind.qbindcode_handler, FakeEvent(user_id),
             PlainArg("000000" if code != "000000" else "000001"),
         ))
-        self.assertIn("验证码不正确", first)
+        self.assertIn("验证码不对", first)
         second = run(capture_handler(
             qbind.qbindcode, qbind.qbindcode_handler, FakeEvent(user_id),
             PlainArg(code),
@@ -624,7 +613,17 @@ class TestEmailVerification(unittest.TestCase):
             verification_source="test:qq_email",
         )
         original_verifier = group.get_group_verifier()
+        original_group_client = group.get_group_mapping_client()
         group.set_group_verifier(group.GensokyoGroupVerifier(FakeGroupMappingClient()))
+        group.set_group_mapping_client(FakeGroupMappingClient())
+        fake_personal_mapping = unittest.mock.AsyncMock()
+        sent: list[str] = []
+
+        async def capture_send(message, *args, **kwargs):
+            # 成功回执走 matcher.send（纯文本契约），capture_handler 只见 finish。
+            sent.append(str(message))
+            return None
+
         try:
             event = FakeGroupEvent("group-owner")
             bot = FakeBot()
@@ -655,19 +654,30 @@ class TestEmailVerification(unittest.TestCase):
             )
             self.assertIn("qgcode", message)
             self.assertEqual(self.sender.messages[-1]["recipient"], "1234567@qq.com")
-            message = run(
-                capture_handler(
-                    group.qgcode,
-                    group.qgcode_handler,
-                    event,
-                    PlainArg(self.sender.messages[-1]["code"]),
+            # #21 修 fake：qgcode 终结走 sync_verified_pair，个人与群两侧 client
+            # 都要在 patch 范围内，且群侧必须走 fake（外部 id 非数字）。
+            with (
+                patch.object(qbind, "_mapping_client", fake_personal_mapping),
+                patch.object(group.qgcode, "send", capture_send),
+            ):
+                run(
+                    capture_handler(
+                        group.qgcode,
+                        group.qgcode_handler,
+                        event,
+                        PlainArg(self.sender.messages[-1]["code"]),
+                    )
                 )
+            self.assertTrue(
+                any("群绑定 QQ 邮箱认证完成" in text for text in sent),
+                f"sent={sent}",
             )
-            self.assertIn("群绑定 QQ 邮箱认证完成", message)
             record = qbind.get_store().get_group("bot-a", "virtual-group")
             self.assertIsNotNone(record)
             self.assertEqual(record.binding_status, "verified")
+            fake_personal_mapping.set_personal_mapping.assert_awaited_once()
         finally:
+            group.set_group_mapping_client(original_group_client)
             group.set_group_verifier(original_verifier)
 
     def _verify_personal_email(self, user_id: str, qq: str = "1234567") -> None:
@@ -839,8 +849,8 @@ class TestEmailVerification(unittest.TestCase):
                 PlainArg("9876543"),
             )
         )
-        self.assertIn("只有当前群主/管理员或 Bot SUPERUSER", message)
-        self.assertIn("操作者本人已认证的 QQ 邮箱", message)
+        self.assertIn("需要群主或群管理员身份", message)
+        self.assertIn("qgstatus", message)
         self.assertIsNone(
             qbind.get_store().find_confirmation(
                 request_kind="group_bind",
@@ -878,7 +888,7 @@ class TestEmailVerification(unittest.TestCase):
         def is_superuser(user_id: str) -> bool:
             return user_id == "super-1"
 
-        with patch.object(group, "_is_superuser", is_superuser):
+        with patch.object(group, "is_bot_superuser", is_superuser):
             message = run(
                 capture_handler(
                     group.qgbind,

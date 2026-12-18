@@ -128,7 +128,9 @@ class TestGroupBinding(unittest.TestCase):
             )
         finally:
             group.set_group_verifier(previous)
-        self.assertIn("已经完成", message)
+        self.assertIn("群绑定已在本地生效", message)
+        # 修 #29：sync_verified_pair 失败不再谎报「本地状态更新失败」——
+        # 群 verified 保留（政策③），收据给出对账入口。
         self.assertEqual(qbind.get_real_group("virtual-group-3", "bot-a"), "9876545")
 
     def test_pending_rebind_keeps_old_verified_mapping(self):
