@@ -2,6 +2,35 @@
 
 All notable changes to QBind are documented here.
 
+## [2026-12-19]
+
+### Added
+- 个人绑定两拍化：邮箱模式且无占用时 `qbind <QQ号>` 直接发码，`qbindcode <6位验证码>` 通过即生效；`confirm_bind` 仅保留给占用接管确认与 legacy 声明模式。
+- 邮箱证明自动顶替：占用者为 `verified`/`declared`/`unbind_pending` 时，新持有者邮箱验证通过后自动接管——旧行置 `revoked`，顶替链落 `replacement_events` 业务取证表并写 `personal.replaced` 审计（凭据=邮箱挑战，可回查）；政策参数 `QBIND_TAKEOVER_DECLARED` / `QBIND_TAKEOVER_UNBIND_PENDING` 默认开启、可关回旧拒绝语义。管理员不能代顶替：顶替凭据始终是目标 QQ 的邮箱验证码。
+- 远端行锚：`personal_bindings`/`group_bindings` 新增 `remote_anchor` 列，升级事务按 `gsk_sync_state` 回填，缺失时 type=11 懒探测校正（非数字身份串不猜、转对账）；type=5 一律按「当前行锚→新值」行迁移语义写入。
+- 远端清理原语：客户端新增置零删除（开关 `QBIND_GSK_ZERO_DELETE` 默认开）、type=18 强制解绑（开关 `QBIND_GSK_FORCE_UNBIND` 默认关，待活体确认后端再开）、type=19 快照、type=11 单行探针；被拒/结果未知时诚实降级为「远端待补清 + 对账入口」，不谎报已清除。
+- 对账双拍：`批量重同步用户映射 对账` 输出快照 diff 四桶（一致/锚点漂移/远端残留/失踪待探测），`对账 执行` 逐残留行按锚置零并写 `personal.reconciled` 审计；快照不可用时明说降级、不假报结果。
+- `qbindaudit <QQ号>`（Bot 管理员）：按 canonical QQ 串查顶替审计链（谁顶替谁、凭据、远端去向）。
+- `qbind帮助`：紧凑指令表（≤15 行）；`QBIND_HELP_IMAGE=on` 时优先图片渲染，失败自动回退文本。
+- `qgcancel` 代撤：默认（`QBIND_GROUP_CANCEL_DELEGATION=owner_only`）群主/Bot 管理员可撤销本群他人的待确认请求，写 `group.request_superseded` 审计；被代撤者按请求令牌再触达时得到被动感知文案；`operators`/`off` 为政策备选值。
+- 失败回执统一内嵌对账/重同步命令入口，消灭「联系管理员」式死胡同；`BindingConflictError` 的 `已存在` 回包收敛为四类 reason_code（幂等重放/已达/他人占用/锚缺失，末类探测校正后单次重试）。
+
+### Changed
+- `_finalize_personal_email_binding` 重排为「预检→declare→verify→sync」：冲突路径撤销本次刚写入的 declared 行，收据不再与库态矛盾；同步失败默认保留本地 `verified` + `sync_pending` 可重试（`QBIND_SYNC_FAILURE_KEEPS_VERIFIED`，与 `qbindverify` 路径同一政策）。
+- `qgunbind <真实群号>` 的执行步收紧为 Bot 管理员（预览仍对群主/群管理员开放）；本群解绑保持两段确认不变。
+- 群权限语义文档化：本群流程发起/确认/取消/验证码开放群主/群管理员/Bot 管理员；跨群释放与 `qgverify`/`qbindverify` 保持 Bot 管理员。术语统一「Bot 管理员」「群管理员」全称。
+- 用户可见回执不再直吐 GSK/type=5/type=11/状态枚举/异常文本；技术细节只进日志与 interface 文档。
+- 15 个命令注册统一 `block=True`（同消息不再穿透到下游业务 matcher）。
+- 批量重同步按 (virtual→real) 远端操作去重：跨 Bot 相同 pair 的同一 type=5 写只执行一次；资格维持 verified-only。
+- `GensokyoGroupVerifier` 的 reason 文本改为中文且不再含内部端点编号（qgstatus「原因」展示位可读）。
+
+### Breaking
+- 删除 `QBIND_EMAIL_CODE_SECRET` 的硬编码开发密钥回退，且不再复用 SMTP 密码：未配置该键时邮箱服务拒发/拒验验证码（回执固定文案），存量部署必须显式配置。
+- 插件 id 失配修复改在调用点：`require("qbind")` → `require("Amia-plugin-qbind")`（mizukisync / economy 两处，随本批跨仓提交）。
+
+### Fixed
+- 顶替/解绑/群确认的三类「收据与库态矛盾」缺陷修复：邮箱验证冲突遗留 declared 行（含顶替阻断后续再绑的问题）、群 `verified` 生效后同步失败却回「本地状态更新失败」、客户端把 fake 签名 TypeError 吞成网络错误（现只捕获 `httpx.TransportError`，其余异常上抛）。
+
 ## [2026-11-14]
 
 ### Added
