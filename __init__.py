@@ -37,6 +37,8 @@ from .gensokyo import (
     GensokyoMappingExistsError,
     GensokyoMappingMissingError,
 )
+from . import config
+from . import rebind
 from .mail import (
     MailConfigurationError,
     MailDeliveryError,
@@ -221,6 +223,15 @@ def _masked_for_display(value: str) -> str:
     """
 
     return str(value).replace("*", "∗")
+
+
+def _mask_qq(value: str) -> str:
+    """回执展示用的 QQ 掩码：保留前两位，其余用不可复制的 ``∗``。"""
+
+    text = str(value).strip()
+    if len(text) <= 2:
+        return text[:1] + "∗"
+    return text[:2] + "∗" * (len(text) - 2)
 
 
 # ---------------------------------------------------------------------------
@@ -759,6 +770,8 @@ _BINDING_COMMANDS = frozenset(
         "qgrebind",
         "qgverify",
         "qbindverify",
+        "qbind帮助",
+        "qbindaudit",
     }
 )
 _INFORMATION_COMMANDS = frozenset({"help", "menu", "qhelp", "帮助", "菜单"})
@@ -1006,7 +1019,7 @@ async def ensure_context_bound(event: MessageEvent, bot: Bot) -> bool:
             logger.exception("QBind personal identity validation failed; blocking business request")
             await bot.send(
                 event,
-                _reply("### ⚠️ 个人身份暂不可用\n\n> QBind 状态校验或 GSK 映射同步失败，业务请求未执行。"),
+                _reply("### ⚠️ 个人身份暂不可用\n\n> 身份状态校验或远端映射同步失败，业务请求未执行。"),
             )
             return False
         if not bound:
@@ -1068,8 +1081,8 @@ async def ensure_context_bound(event: MessageEvent, bot: Bot) -> bool:
         await bot.send(
             event,
             _reply(
-                "### 🔒 GSK 映射同步失败\n\n"
-                "> 外部（GSK）身份映射未能明确同步成功，本次业务请求未执行；"
+                "### 🔒 远端映射同步失败\n\n"
+                "> 远端身份映射未能明确同步成功，本次业务请求未执行；"
                 "可稍后重试，持续失败请用 `qgstatus` 并提供日志给管理员。",
                 _group_status_buttons(),
             ),
@@ -1191,23 +1204,41 @@ def _personal_request(
 
 def _request_message(request: ConfirmationRequest) -> str:
     if request.result_code == "conflict":
-        return "❌ QQ 号绑定冲突：本次个人绑定未完成。请先检查已有绑定或联系管理员处理。"
+        return (
+            "❌ QQ 号绑定冲突：本次个人绑定未完成。"
+            "请先用 qbind 查询已有绑定，或把本条转给 Bot 管理员处理。"
+        )
     if request.result_code == "email_pending":
         return (
             "📨 QQ 邮箱验证码已发送。\n"
             "请在有效期内发送 `qbindcode <6位验证码>` 完成个人绑定。"
         )
     if request.result_code == "declared":
+        # C-03：声明收据，不再提「verified 才同步映射」内部枚举。
         return (
-            "✅ QQ 号已保存到当前 Bot 的 QBind 本地声明。\n"
-            "⚠️ 尚未完成独立所有权核验，因此不会写入 GSK；只有 verified 状态才会同步映射。"
+            "✅ 已记下 QQ 号（本地声明，尚未同步远端）。\n"
+            "发 `qbindcode <6位验证码>` 完成验证，验证后自动可用。"
         )
     if request.result_code == "unbound":
-        return "✅ QBind 本地个人绑定已撤销，历史审计记录已保留；GSK type=5 不提供可靠删除，本地撤销不代表远端映射已清除，需显式对账。"
+        # C-01：解绑回执统一口径；远端清理的实际结果由解绑执行器补话。
+        return (
+            "✅ 本地解绑已完成。远端映射正在清理；如需核对，"
+            "管理员可执行：批量重同步用户映射 对账"
+        )
+    if request.result_code == "operator_canceled":
+        # C-19：被代撤者再次触达同一请求时的被动感知。
+        return (
+            "ℹ️ 你上次的绑定请求已由群管理角色撤销（原因见 qgstatus 时间线）。"
+            "如不认可，请联系群主核实。"
+        )
     if request.result_code == "failed":
-        return "❌ QBind 本地状态更新失败，绑定未报告为成功；请稍后重试或联系管理员检查数据库。"
+        # C-14 同族：不再说「本地状态更新失败」这类与库态矛盾的措辞。
+        return (
+            "❌ 本次操作未完成，数据未改动。可稍后重试同一命令；"
+            "连续失败请联系 Bot 管理员并附本条时间。"
+        )
     if request.result_code == "backend_applied_unrecorded":
-        return "⚠️ 后端状态已变化，但本地持久化未完成；未报告为完全成功，请联系管理员恢复。"
+        return "⚠️ 后端状态已变化，但本地持久化未完成；未报告为完全成功，请联系 Bot 管理员恢复。"
     if request.status == REQUEST_EXPIRED:
         return "⏰ 确认请求已过期，请重新发起。"
     if request.status == REQUEST_CANCELED:
@@ -1224,9 +1255,27 @@ def _request_message(request: ConfirmationRequest) -> str:
 _PERSONAL_MAPPING_CONFLICT = "personal mapping conflicts with active bindings"
 _PERSONAL_MAPPING_WRITE_LOCK = asyncio.Lock()
 
+# 设计 §3.10 对照表回执常量（C-01/C-02）：解绑执行链在多处返回同一口径。
+C_UNBOUND_CLEAN = (
+    "✅ 本地解绑已完成。远端映射正在清理；"
+    "如需核对，管理员可执行：批量重同步用户映射 对账"
+)
+C_UNBOUND_RESIDUAL = (
+    "⚠️ 本地已解绑，但远端映射暂未清除（远端服务拒绝了本次清理）。"
+    "不影响新绑定；管理员可用『批量重同步用户映射 对账』补清。"
+)
+
 
 class _PostMappingAliasError(QbindStorageError):
     """A confirmed remote mapping could not be recorded as a local alias."""
+
+
+class _TakeoverRemoteRefusedError(RuntimeError):
+    """顶替第 1 步远端清理被拒：本地不改动，验证码仍有效（文案 C-07）。"""
+
+    def __init__(self, reason_code: str):
+        super().__init__(reason_code)
+        self.reason_code = reason_code
 
 
 def _personal_mapping_conflicts(records: List[Any]) -> Dict[str, set[str]]:
@@ -1258,22 +1307,6 @@ def _assert_personal_mapping_consistent(
         raise BindingConflictError(_PERSONAL_MAPPING_CONFLICT)
 
 
-async def _set_personal_mapping(
-    external_user_id: str, canonical_user_id: str, *, lock_held: bool = False
-) -> None:
-    async def write_mapping() -> None:
-        _assert_personal_mapping_consistent(external_user_id, canonical_user_id)
-        await _mapping_client.set_personal_mapping(
-            external_user_id, canonical_user_id
-        )
-
-    if lock_held:
-        await write_mapping()
-    else:
-        async with _PERSONAL_MAPPING_WRITE_LOCK:
-            await write_mapping()
-
-
 def _assert_group_mapping_consistent(
     external_group_id: str, canonical_group_id: str
 ) -> None:
@@ -1286,6 +1319,67 @@ def _assert_group_mapping_consistent(
         raise BindingConflictError("group mapping conflicts with active Bot bindings")
 
 
+async def _probe_anchor(value: str) -> Optional[str]:
+    """type=11 懒探测行锚：只接受数字锚；缺行/非数字/客户端不支持一律 None（§3.3 不猜）。"""
+
+    probe = getattr(_mapping_client, "probe_row", None)
+    if not callable(probe):
+        return None
+    try:
+        found = await probe(value)
+    except GensokyoMappingError:
+        logger.warning("reason_code=anchor_probe_failed")
+        return None
+    text = "" if found is None else str(found).strip()
+    if text.isdigit():
+        return text
+    if text:
+        logger.warning("reason_code=anchor_probe_non_numeric")
+    return None
+
+
+async def _ensure_personal_anchor(
+    scope: str, external_id: str, record: PersonalBinding
+) -> Optional[str]:
+    """返回该行当前的远端行锚；列缺失时懒探测并回填。"""
+
+    if record.remote_anchor:
+        return record.remote_anchor
+    state = get_store().get_gsk_sync(scope, external_id, MAPPING_PERSONAL)
+    if state is not None and state.canonical_id:
+        return state.canonical_id
+    probed = await _probe_anchor(external_id)
+    if probed is not None:
+        get_store().set_remote_anchor(
+            bot_scope=scope,
+            external_id=external_id,
+            mapping_kind=MAPPING_PERSONAL,
+            anchor=probed,
+        )
+    return probed
+
+
+async def _ensure_group_anchor(
+    scope: str, external_group: str, record: Any
+) -> Optional[str]:
+    """群行的当前远端锚（与个人侧同规则；虚拟群号仍是数字业务键）。"""
+
+    if record.remote_anchor:
+        return record.remote_anchor
+    state = get_store().get_gsk_sync(scope, external_group, MAPPING_GROUP)
+    if state is not None and state.canonical_id:
+        return state.canonical_id
+    probed = await _probe_anchor(external_group)
+    if probed is not None:
+        get_store().set_remote_anchor(
+            bot_scope=scope,
+            external_id=external_group,
+            mapping_kind=MAPPING_GROUP,
+            anchor=probed,
+        )
+    return probed
+
+
 async def sync_verified_personal_mapping(
     self_id: object, user_id: object
 ) -> PersonalBinding:
@@ -1293,7 +1387,8 @@ async def sync_verified_personal_mapping(
 
     The type=5 write is skipped when SQLite already records the identical
     write for the live row version: Gensokyo is not idempotent and answers a
-    repeat write with ``已存在``.
+    repeat write with ``已存在``.  The write targets the persisted row anchor
+    (§3.3), not the business virtual key.
     """
 
     scope, external_id = str(self_id).strip(), str(user_id).strip()
@@ -1306,57 +1401,78 @@ async def sync_verified_personal_mapping(
             or not record.canonical_user_id
         ):
             raise QbindStorageError("personal mapping is not locally verified")
-        state = store.get_gsk_sync(scope, external_id, MAPPING_PERSONAL)
-        if (
-            state is not None
-            and state.canonical_id == record.canonical_user_id
-            and state.local_version == record.version
-        ):
-            return record
-        _assert_personal_mapping_consistent(external_id, record.canonical_user_id)
-        try:
-            await _mapping_client.set_personal_mapping(
-                external_id, record.canonical_user_id
-            )
-        except GensokyoMappingExistsError as error:
-            # Gensokyo echoes the value we asked to write, so this proves only
-            # that the target is mapped, not which virtual ID holds it.
-            # Absorbing it is an explicit trade-off: the alternative is failing
-            # every command after our own previous write.  A non-standard body
-            # that reports a different value still fails closed.
-            if (
-                error.remote_value is not None
-                and error.remote_value != record.canonical_user_id
-            ):
-                raise
-            logger.warning(
-                "GSK %s mapping already exists; treating the target state as "
-                "reached (local_version=%s)",
-                MAPPING_PERSONAL,
-                record.version,
-            )
-        except GensokyoMappingError:
-            raise
-        except Exception as error:
-            raise GensokyoMappingError(
-                "personal GSK mapping result is unknown", retryable=True
-            ) from error
-        store.record_gsk_sync(
-            bot_scope=scope,
-            external_id=external_id,
-            mapping_kind=MAPPING_PERSONAL,
-            canonical_id=record.canonical_user_id,
-            local_version=record.version,
+        return await _sync_personal_mapping_locked(store, scope, external_id, record)
+
+
+async def _sync_personal_mapping_locked(
+    store: QbindStore, scope: str, external_id: str, record: PersonalBinding
+) -> PersonalBinding:
+    """单个已验证个人行的锚感知同步；调用方必须已持有写入锁。"""
+
+    state = store.get_gsk_sync(scope, external_id, MAPPING_PERSONAL)
+    if (
+        state is not None
+        and state.canonical_id == record.canonical_user_id
+        and state.local_version == record.version
+    ):
+        return record
+    _assert_personal_mapping_consistent(external_id, record.canonical_user_id)
+    anchor = await _ensure_personal_anchor(scope, external_id, record)
+    write_old = anchor if anchor is not None else external_id
+    try:
+        await _mapping_client.set_personal_mapping(
+            write_old, record.canonical_user_id
         )
-        current = store.get_personal(scope, external_id)
+    except GensokyoMappingExistsError as error:
+        # Gensokyo echoes the occupied value; classify_exists separates an
+        # idempotent replay of our own write from a foreign holder (§3.5).
         if (
-            current is None
-            or current.binding_status != PERSONAL_VERIFIED
-            or current.canonical_user_id != record.canonical_user_id
-            or current.version != record.version
+            rebind.classify_exists(
+                error, record.canonical_user_id, reclaimed_this_round=True
+            )
+            == rebind.EXISTS_TARGET_HELD
         ):
-            raise QbindStorageError("personal binding changed during GSK synchronization")
-        return current
+            raise
+        logger.warning(
+            "GSK %s mapping already exists; treating the target state as "
+            "reached (local_version=%s)",
+            MAPPING_PERSONAL,
+            record.version,
+        )
+    except GensokyoMappingMissingError:
+        # 行锚过期：探测校正后单次重试，仍失败按 anchor_stale 上抛（§3.5-④）。
+        probed = await _probe_anchor(external_id)
+        if probed is None or probed == write_old:
+            raise
+        await _mapping_client.set_personal_mapping(probed, record.canonical_user_id)
+    except GensokyoMappingError:
+        raise
+    except Exception as error:
+        raise GensokyoMappingError(
+            "personal GSK mapping result is unknown", retryable=True
+        ) from error
+    store.set_remote_anchor(
+        bot_scope=scope,
+        external_id=external_id,
+        mapping_kind=MAPPING_PERSONAL,
+        anchor=record.canonical_user_id,
+    )
+    current = store.get_personal(scope, external_id)
+    if (
+        current is None
+        or current.binding_status != PERSONAL_VERIFIED
+        or current.canonical_user_id != record.canonical_user_id
+        or current.version < record.version
+    ):
+        raise QbindStorageError("personal binding changed during GSK synchronization")
+    store.record_gsk_sync(
+        bot_scope=scope,
+        external_id=external_id,
+        mapping_kind=MAPPING_PERSONAL,
+        canonical_id=record.canonical_user_id,
+        local_version=current.version,
+    )
+    return current
 
 
 async def sync_verified_pair(
@@ -1399,14 +1515,18 @@ async def sync_verified_pair(
                 and personal_state.canonical_id == real_user
                 and personal_state.local_version == pair.personal.version
             ):
+                anchor = await _ensure_personal_anchor(
+                    scope, external_user, pair.personal
+                )
+                write_old = anchor if anchor is not None else external_user
                 try:
-                    await _mapping_client.set_personal_mapping(
-                        external_user, real_user
-                    )
+                    await _mapping_client.set_personal_mapping(write_old, real_user)
                 except GensokyoMappingExistsError as error:
                     if (
-                        error.remote_value is not None
-                        and error.remote_value != real_user
+                        rebind.classify_exists(
+                            error, real_user, reclaimed_this_round=True
+                        )
+                        == rebind.EXISTS_TARGET_HELD
                     ):
                         raise
                     logger.warning(
@@ -1415,19 +1535,33 @@ async def sync_verified_pair(
                         MAPPING_PERSONAL,
                         pair.personal.version,
                     )
+                except GensokyoMappingMissingError:
+                    probed = await _probe_anchor(external_user)
+                    if probed is None or probed == write_old:
+                        raise
+                    await _mapping_client.set_personal_mapping(probed, real_user)
+                store.set_remote_anchor(
+                    bot_scope=scope,
+                    external_id=external_user,
+                    mapping_kind=MAPPING_PERSONAL,
+                    anchor=real_user,
+                )
+                refreshed = store.get_personal(scope, external_user)
                 store.record_gsk_sync(
                     bot_scope=scope,
                     external_id=external_user,
                     mapping_kind=MAPPING_PERSONAL,
                     canonical_id=real_user,
-                    local_version=pair.personal.version,
+                    local_version=(
+                        refreshed.version if refreshed else pair.personal.version
+                    ),
                 )
                 current = store.get_verified_pair(
                     scope, external_user, external_group
                 )
                 if (
                     current is None
-                    or current.personal.version != pair.personal.version
+                    or current.personal.version < pair.personal.version
                     or current.group.version != pair.group.version
                     or current.personal.canonical_user_id != real_user
                     or current.group.real_group_id != real_group
@@ -1443,14 +1577,20 @@ async def sync_verified_pair(
                 # From this line on the remote group mapping may be partially
                 # applied, so any later failure must be pinned as a conflict.
                 partial_risk = True
+                group_anchor = await _ensure_group_anchor(
+                    scope, external_group, pair.group
+                )
+                group_old = (
+                    group_anchor if group_anchor is not None else external_group
+                )
                 try:
-                    await group_client.set_group_mapping(
-                        external_group, real_group
-                    )
+                    await group_client.set_group_mapping(group_old, real_group)
                 except GensokyoMappingExistsError as error:
                     if (
-                        error.remote_value is not None
-                        and error.remote_value != real_group
+                        rebind.classify_exists(
+                            error, real_group, reclaimed_this_round=True
+                        )
+                        == rebind.EXISTS_TARGET_HELD
                     ):
                         raise
                     logger.warning(
@@ -1459,18 +1599,32 @@ async def sync_verified_pair(
                         MAPPING_GROUP,
                         pair.group.version,
                     )
+                except GensokyoMappingMissingError:
+                    probed = await _probe_anchor(external_group)
+                    if probed is None or probed == group_old:
+                        raise
+                    await group_client.set_group_mapping(probed, real_group)
+                store.set_remote_anchor(
+                    bot_scope=scope,
+                    external_id=external_group,
+                    mapping_kind=MAPPING_GROUP,
+                    anchor=real_group,
+                )
+                refreshed_group = store.get_group(scope, external_group)
                 store.record_gsk_sync(
                     bot_scope=scope,
                     external_id=external_group,
                     mapping_kind=MAPPING_GROUP,
                     canonical_id=real_group,
-                    local_version=pair.group.version,
+                    local_version=(
+                        refreshed_group.version if refreshed_group else pair.group.version
+                    ),
                 )
             current = store.get_verified_pair(scope, external_user, external_group)
             if (
                 current is None
-                or current.personal.version != pair.personal.version
-                or current.group.version != pair.group.version
+                or current.personal.version < pair.personal.version
+                or current.group.version < pair.group.version
             ):
                 raise QbindStorageError("verified pair changed during GSK synchronization")
             return current
@@ -1499,7 +1653,40 @@ async def sync_verified_pair(
             ) from error
 
 
-bind = on_command("qbind", priority=5, block=False)
+bind = on_command("qbind", priority=5, block=True)
+
+
+async def _start_bind_code(scope: str, user_id: str, candidate: str) -> str:
+    """发起个人绑定邮箱挑战，返回掩码邮箱；失败异常上抛由命令层处理。"""
+
+    _, masked = await start_email_challenge(
+        purpose="personal_bind",
+        bot_scope=scope,
+        actor_user_id=user_id,
+        external_user_id=user_id,
+        candidate_id=candidate,
+        qq_number=candidate,
+    )
+    return masked
+
+
+def _takeover_notice_line(scope: str, user_id: str) -> str:
+    """C-15：被顶替者下一次走 qbind 流程时被动告知（replacement 审计命中）。"""
+
+    try:
+        events = get_store().get_replacement_events(
+            bot_scope=scope, old_external_user_id=user_id, limit=1
+        )
+    except QbindStorageError:
+        logger.warning("reason_code=takeover_notice_read_failed")
+        return ""
+    if not events:
+        return ""
+    date = str(events[0].created_at)[:10]
+    return (
+        f"\n> ℹ️ 你的绑定已于 {date} 经邮箱验证转移到另一会话身份。"
+        "如非本人操作请联系 Bot 管理员。"
+    )
 
 
 @bind.handle()
@@ -1548,7 +1735,7 @@ async def bind_handler(
                     await bind.finish(
                         _reply(
                             "### ⚠️ 远端缺少会话身份记录\n\n"
-                            "> Gensokyo 中找不到当前会话对应的虚拟身份记录，可能已随会话或服务重启回收，本次无法建立映射。\n"
+                            "> 远端映射中找不到当前会话对应的虚拟身份记录，可能已随会话或服务重启回收，本次无法建立映射。\n"
                             "> 请在群内或私聊中正常发送一条消息后再试；持续失败请联系管理员。",
                             _personal_action_buttons(user_id),
                         )
@@ -1568,24 +1755,26 @@ async def bind_handler(
                     logger.exception("verified personal mapping sync failed")
                     await bind.finish(
                         _reply(
-                            "### ❌ GSK 用户映射同步失败\n\n"
+                            "### ❌ 远端用户映射同步失败\n\n"
                             "> 当前个人身份未报告同步成功，请稍后重试或联系管理员对账。",
                             _personal_action_buttons(user_id),
                         )
                     )
                 await bind.finish(
                     _reply(
-                        "### ✅ GSK 用户映射已同步\n\n"
+                        "### ✅ 远端用户映射已同步\n\n"
                         "> 当前个人绑定状态未更改。",
                         _personal_action_buttons(user_id),
                     )
                 )
             if current.binding_status == PERSONAL_VERIFIED:
+                # C-05：给出口、动词开头，不再提「渲染的按钮/管理员对账流程」。
+                masked_current = _mask_qq(current.canonical_user_id or "")
                 await bind.finish(
                     _reply(
-                        "### ℹ️ 当前已有个人绑定\n\n"
-                        "> 当前 Bot 下已经存在已验证个人身份。\n"
-                        "> 如需更换或撤销，请使用渲染的按钮或管理员对账流程。",
+                        "### ℹ️ 你已绑定 QQ " + masked_current + "\n\n"
+                        "> 想换一个号：先 `qunbind` 解绑（2 步），"
+                        "或直接发 `qbind <新QQ>` 走接管验证。",
                         _personal_action_buttons(user_id),
                     )
                 )
@@ -1626,10 +1815,9 @@ async def bind_handler(
                     )
                 await bind.finish(
                     _reply(
-                        "### 📩 重新验证 QQ 邮箱\n\n"
-                        f"> 验证码已发送至：`{_masked_for_display(masked)}`\n"
-                        "> 请发送 `qbindcode <6位验证码>` 完成个人绑定。\n"
-                        "> 验证码有效期为 10 分钟。",
+                        "### 📩 新验证码已发到绑定 QQ 的邮箱\n\n"
+                        f"> 收件邮箱：`{_masked_for_display(masked)}`\n"
+                        "> 收到后发 `qbindcode <6位验证码>` 即可；10 分钟内有效。",
                         _personal_email_code_buttons(user_id),
                     )
                 )
@@ -1640,7 +1828,7 @@ async def bind_handler(
                 await bind.finish(
                     _reply(
                         "### ℹ️ 当前个人身份仍为声明状态\n\n"
-                        "> 声明不会写入 GSK；需要完成邮箱或可信审核并进入 verified 后才可同步。",
+                        "> 声明尚未同步到远端；发送 `qbindcode <6位验证码>` 完成邮箱验证后自动可用。",
                         _personal_action_buttons(user_id),
                     )
                 )
@@ -1661,6 +1849,67 @@ async def bind_handler(
                     _personal_action_buttons(user_id),
                 )
             )
+        takeover_pending = False
+        if email_verification_required():
+            plan = rebind.plan_takeover(
+                get_store(),
+                bot_scope=scope,
+                user_id=user_id,
+                candidate=candidate,
+                email_required=True,
+            )
+            if plan.kind == rebind.TAKEOVER_BLOCKED:
+                logger.warning(
+                    "QBind bind refused takeover; reason_code=bind.takeover_blocked_%s",
+                    plan.blocked_reason,
+                )
+                await bind.finish(
+                    _reply(
+                        "### ❌ QQ 号绑定冲突：该 QQ 号正被其他会话身份占用\n\n"
+                        "> 占用方当前状态不可接管；请等待对方完成验证，"
+                        "或把本条转给 Bot 管理员处理。",
+                        _personal_action_buttons(user_id),
+                    )
+                )
+            if plan.kind == rebind.TAKEOVER_NO_TAKERS:
+                # 两拍化：无占用直接发码，不再经过 confirm_bind。
+                try:
+                    _assert_personal_mapping_consistent(user_id, candidate)
+                except BindingConflictError:
+                    logger.warning(
+                        "QBind bind rejected; reason_code=bind.cross_bot_conflict_precheck"
+                    )
+                    await bind.finish(
+                        _reply(
+                            "### ❌ 个人映射冲突\n\n"
+                            "> 检测到其他 Bot 的有效个人绑定与当前请求不一致，"
+                            "未更新映射或本地身份。",
+                            _personal_action_buttons(user_id),
+                        )
+                    )
+                try:
+                    masked = await _start_bind_code(scope, user_id, candidate)
+                except (MailConfigurationError, MailDeliveryError):
+                    logger.exception(
+                        "QBind bind code send failed; reason_code=binding.code_send_failed"
+                    )
+                    await bind.finish(
+                        _reply(
+                            "### ❌ 验证码邮件发送失败\n\n"
+                            "> 本次没有改动任何数据。已通知 Bot 管理员。",
+                            _personal_action_buttons(user_id, include_unbind=False),
+                        )
+                    )
+                await bind.finish(
+                    _reply(
+                        "### 📩 验证码已发到绑定 QQ 的邮箱\n\n"
+                        f"> 收件邮箱：`{_masked_for_display(masked)}`\n"
+                        "> 收到后发 `qbindcode <6位验证码>` 即可生效；10 分钟内有效。"
+                        + _takeover_notice_line(scope, user_id),
+                        _personal_email_code_buttons(user_id),
+                    )
+                )
+            takeover_pending = plan.kind == rebind.TAKEOVER_ALLOWED
         request = get_store().create_confirmation(
             request_kind="personal_bind",
             bot_scope=scope,
@@ -1670,25 +1919,39 @@ async def bind_handler(
             expected_version=current.version if current else None,
             ttl_seconds=120,
         )
-    except QbindStorageError as error:
+    except QbindStorageError:
         logger.exception("personal binding request could not be persisted")
         await bind.finish(
             _reply(
-                f"### ❌ 绑定请求未保存\n\n> {error}",
+                "### ❌ 绑定请求未保存\n\n"
+                "> 本次没有改动任何数据，请稍后重试；持续失败请联系 Bot 管理员。",
                 _personal_action_buttons(user_id, include_unbind=False),
             )
         )
     await bind.finish(
         _reply(
-            "### ⚠️ 确认个人身份声明\n\n"
-            f"> 待声明 QQ：`{candidate}`\n\n"
-            "> 确认后会将此 QQ 号保存到当前 Bot 的 QBind 本地映射，供后台业务使用。"
-            "这属于本人声明，不代表已完成所有权核验；后续可通过安全审核提升状态。\n"
-            "> ⏰ 请求两分钟内有效。",
+            (
+                "### ⚠️ 该 QQ 已绑在另一身份上\n\n"
+                f"> 待接管 QQ：`{candidate}`\n\n"
+                "> 确认后进入邮箱验证：验证码发到该 QQ 的邮箱，"
+                "验证通过即自动转移到当前身份（原绑定会被撤销并留审计）。\n"
+                "> ⏰ 请求两分钟内有效。"
+            )
+            if takeover_pending
+            else (
+                "### ⚠️ 确认个人身份声明\n\n"
+                f"> 待声明 QQ：`{candidate}`\n\n"
+                "> 确认后会将此 QQ 号保存到当前 Bot 的 QBind 本地映射，供后台业务使用。"
+                "这属于本人声明，不代表已完成所有权核验；后续可通过安全审核提升状态。\n"
+                "> ⏰ 请求两分钟内有效。"
+            )
+            + _takeover_notice_line(scope, user_id),
             [
                 [
                     {
-                        "render_data.label": "✅ 确认声明",
+                        "render_data.label": "✅ 开始接管验证"
+                        if takeover_pending
+                        else "✅ 确认声明",
                         "action.data": f"confirm_bind {request.request_id}",
                         "action.enter": True,
                         "action.permission.type": 0,
@@ -1707,7 +1970,7 @@ async def bind_handler(
     )
 
 
-confirm = on_command("confirm_bind", priority=5, block=False)
+confirm = on_command("confirm_bind", priority=5, block=True)
 
 
 @confirm.handle()
@@ -1801,68 +2064,57 @@ async def confirm_handler(
             "QBind confirmation hit an existing canonical owner; "
             "reason_code=confirm_bind.canonical_owner_exists"
         )
-        if any(
-            owner.binding_status != PERSONAL_VERIFIED for owner in foreign_owners
-        ):
-            # declare_personal(allow_verified_canonical_reuse=True) only reuses
-            # a canonical whose other owners are all verified, so a declared or
-            # unbind_pending owner cannot be taken over even with mailbox proof.
+        plan = rebind.plan_takeover(
+            get_store(),
+            bot_scope=scope,
+            user_id=user_id,
+            candidate=candidate,
+            email_required=email_verification_required(),
+        )
+        if plan.kind != rebind.TAKEOVER_ALLOWED:
+            reason = plan.blocked_reason or "blocked"
             get_store().complete_confirmation(
                 request.request_id,
                 result_code="conflict",
                 status=REQUEST_FAILED,
-                error="canonical identity is already owned by another user",
+                error=f"takeover blocked: {reason}",
             )
+            if reason == "legacy_declaration_mode":
+                await confirm.finish(
+                    _reply(
+                        "### ❌ QQ 号绑定冲突：该 QQ 号已被其他会话身份绑定\n\n"
+                        "> 当前部署为本地声明模式，需要启用 QQ 邮箱认证后，"
+                        "才能通过邮箱验证证明归属并转移绑定。\n"
+                        "> 如急需处理，请联系 Bot 管理员对账。",
+                        _personal_action_buttons(user_id),
+                    )
+                )
             await confirm.finish(
                 _reply(
                     "### ❌ QQ 号绑定冲突：该 QQ 号正被其他会话身份占用\n\n"
-                    "> 占用方尚未完成验证，当前不能接管；"
-                    "请等待对方完成验证或联系管理员对账。",
+                    "> 占用方当前状态不可接管；请等待对方完成验证，"
+                    "或把本条转给 Bot 管理员处理。",
                     _personal_action_buttons(user_id),
                 )
             )
-        if not email_verification_required():
-            failed = get_store().complete_confirmation(
-                request.request_id,
-                result_code="conflict",
-                status=REQUEST_FAILED,
-                error="canonical identity is already owned by another user",
-            )
-            await confirm.finish(
-                _reply(
-                    "### ❌ QQ 号绑定冲突：该 QQ 号已被其他会话身份绑定\n\n"
-                    "> 当前部署为本地声明模式，需要启用 QQ 邮箱认证后，"
-                    "才能通过邮箱验证证明归属并转移绑定。\n"
-                    "> 如急需处理，请联系管理员对账。",
-                    _personal_action_buttons(user_id),
-                )
-            )
-        # Another virtual identity already owns this canonical QQ.  The mailbox
-        # is the same ownership proof required for a first bind, so passing it
-        # transfers the canonical to this identity; the previous row stays
-        # verified as history and the takeover creates no event alias.
+        # 邮箱证明与首绑同凭据：验证通过后由 qbindcode 编排自动转移；
+        # 旧行撤销与远端清理的审计链落在 replacement_events。
         try:
-            _, masked = await start_email_challenge(
-                purpose="personal_bind",
-                bot_scope=scope,
-                actor_user_id=user_id,
-                external_user_id=user_id,
-                candidate_id=candidate,
-                qq_number=candidate,
-            )
-        except (MailConfigurationError, MailDeliveryError) as error:
+            masked = await _start_bind_code(scope, user_id, candidate)
+        except (MailConfigurationError, MailDeliveryError):
             logger.exception(
-                "personal QQ email verification code delivery failed during takeover"
+                "QBind takeover code send failed; reason_code=binding.code_send_failed"
             )
-            failed = get_store().complete_confirmation(
+            get_store().complete_confirmation(
                 request.request_id,
                 result_code="failed",
                 status=REQUEST_FAILED,
-                error=str(error),
+                error="email_send_failed",
             )
             await confirm.finish(
                 _reply(
-                    f"### ❌ 邮箱验证码发送失败\n\n> {error}",
+                    "### ❌ 验证码邮件发送失败\n\n"
+                    "> 本次没有改动任何数据。已通知 Bot 管理员。",
                     _personal_action_buttons(user_id, include_unbind=False),
                 )
             )
@@ -1901,31 +2153,25 @@ async def confirm_handler(
         )
     if email_verification_required():
         try:
-            _, masked = await start_email_challenge(
-                purpose="personal_bind",
-                bot_scope=scope,
-                actor_user_id=user_id,
-                external_user_id=user_id,
-                candidate_id=candidate,
-                qq_number=candidate,
-            )
-        except (MailConfigurationError, MailDeliveryError) as error:
+            masked = await _start_bind_code(scope, user_id, candidate)
+        except (MailConfigurationError, MailDeliveryError):
             logger.exception(
-                "personal QQ email verification code delivery failed during confirmation"
+                "QBind confirmation code send failed; reason_code=binding.code_send_failed"
             )
-            failed = get_store().complete_confirmation(
+            get_store().complete_confirmation(
                 request.request_id,
                 result_code="failed",
                 status=REQUEST_FAILED,
-                error=str(error),
+                error="email_send_failed",
             )
             await confirm.finish(
                 _reply(
-                    f"### ❌ 邮箱验证码发送失败\n\n> {error}",
+                    "### ❌ 验证码邮件发送失败\n\n"
+                    "> 本次没有改动任何数据。已通知 Bot 管理员。",
                     _personal_action_buttons(user_id, include_unbind=False),
                 )
             )
-        completed = get_store().complete_confirmation(
+        get_store().complete_confirmation(
             request.request_id, result_code="email_pending"
         )
         await confirm.finish(
@@ -1979,8 +2225,20 @@ personal_mapping_resync = on_command(
 async def handle_personal_mapping_resync(
     bot: Bot, matcher: Matcher, args: Message = CommandArg()
 ) -> None:
-    """Preview by default; append 执行 to perform one explicit serial batch."""
-    execute = str(args).strip() == "执行"
+    """Preview by default; append 执行 to perform one explicit serial batch.
+
+    追加「对账」输出快照 diff 四桶，「对账 执行」补清远端残留——这是文案里
+    指引管理员使用的唯一对账入口（消灭 C1 死胡同）。
+    """
+
+    mode = " ".join(str(args).split())
+    if mode in {"对账", "对账 执行"}:
+        await _handle_reconciliation(matcher, execute=mode == "对账 执行")
+        return
+    execute = mode == "执行"
+    eligible_statuses = {PERSONAL_VERIFIED}
+    if config.batch_resync_eligibility() == "verified_plus_declared":
+        eligible_statuses.add(PERSONAL_DECLARED)
     try:
         records = get_store().list_active_personal_bindings()
         guard_records = get_store().list_locally_resolvable_personal_bindings()
@@ -1998,17 +2256,22 @@ async def handle_personal_mapping_resync(
     eligible_records = [
         record
         for record in records
-        if record.canonical_user_id and record.binding_status == PERSONAL_VERIFIED
+        if record.canonical_user_id and record.binding_status in eligible_statuses
     ]
-    unique_pairs = list(dict.fromkeys(
-        (record.bot_scope, record.external_user_id)
-        for record in eligible_records
-    ))
+    # type=5 无 Bot scope：同一 (virtual→real) 远端写操作只执行一次。
+    preview_pairs_by_op: dict[tuple[str, str], tuple[str, str]] = {}
+    for record in eligible_records:
+        preview_pairs_by_op.setdefault(
+            (record.external_user_id, record.canonical_user_id),
+            (record.bot_scope, record.external_user_id),
+        )
+    unique_pairs = list(preview_pairs_by_op.values())
     skipped = len(eligible_records) - len(unique_pairs)
     if not execute:
         await matcher.finish(
             f"预览：待同步 {len(unique_pairs)} 条个人映射，重复跳过 {skipped} 条。"
             "确认后发送：批量重同步用户映射 执行。群组映射不受影响。"
+            "如需核对远端残留，发送：批量重同步用户映射 对账。"
         )
 
     # Re-read immediately before the first write so preview-time state is never reused.
@@ -2026,12 +2289,16 @@ async def handle_personal_mapping_resync(
     eligible_records = [
         record
         for record in records
-        if record.canonical_user_id and record.binding_status == PERSONAL_VERIFIED
+        if record.canonical_user_id and record.binding_status in eligible_statuses
     ]
-    unique_pairs = list(dict.fromkeys(
-        (record.bot_scope, record.external_user_id)
-        for record in eligible_records
-    ))
+    # type=5 无 Bot scope：同一 (virtual→real) 远端写操作只执行一次。
+    pairs_by_remote_op: dict[tuple[str, str], tuple[str, str]] = {}
+    for record in eligible_records:
+        pairs_by_remote_op.setdefault(
+            (record.external_user_id, record.canonical_user_id),
+            (record.bot_scope, record.external_user_id),
+        )
+    unique_pairs = list(pairs_by_remote_op.values())
     skipped = len(eligible_records) - len(unique_pairs)
     succeeded = failed = 0
     for scope, virtual_user_id in unique_pairs:
@@ -2047,6 +2314,160 @@ async def handle_personal_mapping_resync(
     )
 
 
+async def _handle_reconciliation(matcher: Matcher, *, execute: bool) -> None:
+    """对账双拍：type=19 快照 diff 四桶；「执行」逐残留行按锚置零并留审计。"""
+
+    client = _mapping_client
+    fetch = getattr(client, "fetch_snapshot", None)
+    entries: Optional[list[dict[str, Any]]] = None
+    if callable(fetch):
+        try:
+            entries = rebind.normalize_snapshot(await fetch())
+        except GensokyoMappingError:
+            logger.warning("reason_code=reconcile_snapshot_unavailable")
+    if entries is None:
+        # 特性降级：快照不可用（服务未启动或旧版本），不谎报对账结果。
+        await matcher.finish(
+            "映射对账未执行：远端快照暂不可用（服务未启动或版本过旧）。"
+            "请确认远端映射服务后重发：批量重同步用户映射 对账。"
+        )
+    report = rebind.build_reconcile_report(get_store(), entries)
+    lines = [
+        "映射对账："
+        f"一致 {report['consistent']} 条；锚点漂移 {len(report['drift'])} 条；"
+        f"远端残留 {len(report['residual'])} 条；待探测 {len(report['missing'])} 条。"
+        f"（快照条目 {report['snapshot_total']}）"
+    ]
+    for bucket in ("drift", "missing"):
+        for line in report[bucket][:5]:
+            lines.append(f"- {line}")
+    residual = report["residual"]
+    if not execute:
+        if residual:
+            lines.append(
+                "残留样例：" + "；".join(item["label"] for item in residual[:3])
+            )
+        lines.append("如需补清残留：批量重同步用户映射 对账 执行。")
+        await matcher.finish("\n".join(lines))
+    cleared = refused = 0
+    for item in residual:
+        outcome = await rebind.release_remote(client, anchor=item["anchor"])
+        result_code = "cleared" if outcome == rebind.RELEASE_CLEANED else outcome
+        cleared += 1 if outcome == rebind.RELEASE_CLEANED else 0
+        refused += 0 if outcome == rebind.RELEASE_CLEANED else 1
+        try:
+            get_store().record_reconcile_action(
+                bot_scope=str(item.get("bot_scope") or "reconcile"),
+                external_id=str(item.get("external_user_id") or item["anchor"]),
+                canonical_id=str(item["anchor"]),
+                result_code=result_code,
+            )
+        except QbindStorageError:
+            logger.warning("reason_code=reconcile_audit_failed")
+    await matcher.finish(
+        f"对账执行完成：补清 {cleared} 条，未清 {refused} 条；结果已写入审计日志。"
+    )
+
+
+qbind_audit = on_command(
+    "qbindaudit", permission=SUPERUSER, priority=5, block=True
+)
+
+
+@qbind_audit.handle()
+async def handle_qbind_audit(matcher: Matcher, args: Message = CommandArg()) -> None:
+    """SU 顶替审计查询：按 canonical QQ 串 replacement 链（含远端去向）。"""
+
+    requested = " ".join(str(args).split())
+    if not requested.isdigit():
+        await matcher.finish("用法：qbindaudit <QQ号>；查询该 QQ 的顶替审计链。")
+    try:
+        events = get_store().get_replacement_events(
+            bot_scope=None, canonical_user_id=requested, limit=10
+        )
+    except QbindStorageError:
+        logger.error("qbindaudit could not read replacement events")
+        await matcher.finish("审计查询失败：无法读取本地数据库。")
+    if not events:
+        await matcher.finish(f"未找到与 QQ {requested} 相关的顶替审计记录。")
+    lines = [f"QQ {requested} 顶替审计（最近 {len(events)} 条，新→旧）："]
+    for event in events:
+        lines.append(
+            f"- {event.created_at} 虚拟 {event.old_external_user_id}"
+            f"（{event.old_binding_status}）→ 虚拟 {event.new_external_user_id}"
+            f"｜远端 {event.remote_action or '-'}"
+            f"｜凭据 {event.email_challenge_id or '-'}"
+        )
+    await matcher.finish("\n".join(lines))
+
+
+async def _sync_personal_locked_now(scope: str, external_id: str) -> PersonalBinding:
+    """已持锁的同步入口：重读当前 verified 行再执行锚感知 type=5 迁移。"""
+
+    store = get_store()
+    record = store.get_personal(scope, external_id)
+    if (
+        record is None
+        or record.binding_status != PERSONAL_VERIFIED
+        or not record.canonical_user_id
+    ):
+        raise QbindStorageError("personal mapping is not locally verified")
+    return await _sync_personal_mapping_locked(store, scope, external_id, record)
+
+
+async def _link_personal_email_alias(
+    store: QbindStore,
+    scope: str,
+    user_id: str,
+    candidate: str,
+    verified: PersonalBinding,
+    challenge_id: str,
+    verified_retry: bool,
+) -> PersonalBinding:
+    """verified 后补 candidate 事件键别名；顶替场景（仍有他人 active 行）不建别名。"""
+
+    other_owners = [
+        owner
+        for owner in store.list_active_personal_by_canonical(scope, candidate)
+        if owner.external_user_id != user_id
+    ]
+    if other_owners:
+        logger.info(
+            "personal canonical taken over by email proof (source=%s)",
+            verified.verification_source,
+        )
+        return verified
+    get_store().assert_verified_personal_alias_available(
+        bot_scope=scope,
+        external_user_id=candidate,
+        canonical_user_id=candidate,
+        source_external_user_id=user_id,
+        email_challenge_id=challenge_id,
+        source_expected_version=verified.version,
+        require_unique_challenge=verified_retry,
+        reject_revoked_target=True,
+    )
+    try:
+        return store.link_verified_personal(
+            bot_scope=scope,
+            external_user_id=candidate,
+            canonical_user_id=candidate,
+            bound_by_user_id=user_id,
+            verified_by=user_id,
+            verification_source="qbind:qq_email_alias",
+            operation_id=challenge_id,
+            source_external_user_id=user_id,
+            email_challenge_id=challenge_id,
+            source_expected_version=verified.version,
+            require_unique_challenge=verified_retry,
+            reject_revoked_target=True,
+        )
+    except Exception as error:
+        raise _PostMappingAliasError(
+            "Gensokyo mapping succeeded but local alias persistence failed"
+        ) from error
+
+
 async def _finalize_personal_email_binding(
     scope: str,
     user_id: str,
@@ -2054,9 +2475,18 @@ async def _finalize_personal_email_binding(
     challenge_id: str,
     *,
     verified_retry: bool,
-):
+) -> tuple[PersonalBinding, str]:
+    """邮箱通过后的落库编排：预检→（顶替 | declare→verify→sync）+补偿。
+
+    返回 ``(binding, outcome)``，outcome ∈ verified / sync_pending /
+    takeover / takeover_sync_pending；冲突路径撤销本次刚写入的 declared 行
+    （修复 #17/#18：收据与库态不再矛盾）。
+    """
+
     async with _PERSONAL_MAPPING_WRITE_LOCK:
-        current = get_store().get_personal(scope, user_id)
+        store = get_store()
+        current = store.get_personal(scope, user_id)
+        declared_here = False
         if verified_retry:
             if (
                 current is None
@@ -2067,8 +2497,44 @@ async def _finalize_personal_email_binding(
                     "verified email retry source is no longer a matching verified binding"
                 )
         else:
+            # 预检（不写库）：跨 Bot 一致性与接管裁决先行。
+            # The exact QQ-mail challenge is the ownership proof; type=5 success is not.
+            _assert_personal_mapping_consistent(user_id, candidate)
+            plan = rebind.plan_takeover(
+                store,
+                bot_scope=scope,
+                user_id=user_id,
+                candidate=candidate,
+                email_required=True,
+            )
+            if plan.kind == rebind.TAKEOVER_BLOCKED:
+                raise BindingConflictError(
+                    "qbind_takeover_blocked:" + (plan.blocked_reason or "blocked")
+                )
+            if plan.kind == rebind.TAKEOVER_ALLOWED:
+                result = await rebind.execute_takeover(
+                    store,
+                    _mapping_client,
+                    bot_scope=scope,
+                    new_external_user_id=user_id,
+                    canonical_user_id=candidate,
+                    email_challenge_id=challenge_id,
+                    operation_id=challenge_id,
+                    takers=plan.takers,
+                    sync_write=lambda: _sync_personal_locked_now(scope, user_id),
+                )
+                if result.kind == "remote_refused":
+                    raise _TakeoverRemoteRefusedError(
+                        result.reason_code or "gsk_release_refused"
+                    )
+                outcome = (
+                    "takeover_sync_pending"
+                    if result.kind == "sync_pending"
+                    else "takeover"
+                )
+                return result.binding, outcome
             if current is None or current.binding_status == PERSONAL_REVOKED:
-                current = get_store().declare_personal(
+                current = store.declare_personal(
                     bot_scope=scope,
                     external_user_id=user_id,
                     canonical_user_id=candidate,
@@ -2077,6 +2543,7 @@ async def _finalize_personal_email_binding(
                     operation_id=challenge_id,
                     allow_verified_canonical_reuse=True,
                 )
+                declared_here = True
             elif current.canonical_user_id != candidate:
                 raise BindingConflictError(
                     "current personal QQ differs from email challenge"
@@ -2085,72 +2552,56 @@ async def _finalize_personal_email_binding(
                 raise QbindStorageError(
                     f"personal binding cannot be email-verified from {current.binding_status}"
                 )
-
-        if current is None or current.canonical_user_id != candidate:
-            raise QbindStorageError(
-                "personal binding differs from the email challenge candidate"
-            )
-
-        # The exact QQ-mail challenge is the ownership proof; type=5 success is not.
-        await _set_personal_mapping(user_id, candidate, lock_held=True)
-        if current.binding_status == PERSONAL_DECLARED:
-            verified = get_store().verify_personal(
-                bot_scope=scope,
-                external_user_id=user_id,
-                verified_by=user_id,
-                verification_source="qbind:qq_email",
-                operation_id=challenge_id,
-            )
-        else:
-            verified = current
-
-        other_owners = [
-            owner
-            for owner in get_store().list_active_personal_by_canonical(scope, candidate)
-            if owner.external_user_id != user_id
-        ]
-        if other_owners:
-            # Email proof is the same evidence as a first bind, so a canonical
-            # already held by another identity moves here.  The previous row
-            # stays verified for history and no event alias is created.
-            logger.info(
-                "personal canonical taken over by email proof (source=%s)",
-                verified.verification_source,
-            )
-            return verified
-        source_expected_version = verified.version
-        get_store().assert_verified_personal_alias_available(
-            bot_scope=scope,
-            external_user_id=candidate,
-            canonical_user_id=candidate,
-            source_external_user_id=user_id,
-            email_challenge_id=challenge_id,
-            source_expected_version=source_expected_version,
-            require_unique_challenge=verified_retry,
-            reject_revoked_target=True,
-        )
         try:
-            return get_store().link_verified_personal(
-                bot_scope=scope,
-                external_user_id=candidate,
-                canonical_user_id=candidate,
-                bound_by_user_id=user_id,
-                verified_by=user_id,
-                verification_source="qbind:qq_email_alias",
-                operation_id=challenge_id,
-                source_external_user_id=user_id,
-                email_challenge_id=challenge_id,
-                source_expected_version=source_expected_version,
-                require_unique_challenge=verified_retry,
-                reject_revoked_target=True,
+            if config.sync_failure_keeps_verified():
+                # 政策③：先 verified，远端失败保留本地生效 + sync_pending 可重试。
+                verified = store.verify_personal(
+                    bot_scope=scope,
+                    external_user_id=user_id,
+                    verified_by=user_id,
+                    verification_source="qbind:qq_email",
+                    operation_id=challenge_id,
+                )
+                try:
+                    await _sync_personal_locked_now(scope, user_id)
+                except GensokyoMappingMissingError:
+                    raise
+                except GensokyoMappingError:
+                    store.mark_remote_sync_error(
+                        bot_scope=scope,
+                        external_id=user_id,
+                        mapping_kind=MAPPING_PERSONAL,
+                        reason_code="sync_pending",
+                        operation_id=challenge_id,
+                    )
+                    return verified, "sync_pending"
+            else:
+                await _sync_personal_locked_now(scope, user_id)
+                verified = store.verify_personal(
+                    bot_scope=scope,
+                    external_user_id=user_id,
+                    verified_by=user_id,
+                    verification_source="qbind:qq_email",
+                    operation_id=challenge_id,
+                )
+            linked = await _link_personal_email_alias(
+                store, scope, user_id, candidate, verified, challenge_id, verified_retry
             )
-        except Exception as error:
-            raise _PostMappingAliasError(
-                "Gensokyo mapping succeeded but local alias persistence failed"
-            ) from error
+            return linked, "verified"
+        except (BindingConflictError, GensokyoMappingError, QbindStorageError):
+            if declared_here:
+                # 本次 finalize 刚声明的行必须随失败一起撤销（修复 #17 遗留行）。
+                store.revert_personal_declaration(
+                    bot_scope=scope,
+                    external_user_id=user_id,
+                    canonical_user_id=candidate,
+                    reason_code="finalize_conflict_rollback",
+                    operation_id=challenge_id,
+                )
+            raise
 
 
-qbindcode = on_command("qbindcode", priority=5, block=False)
+qbindcode = on_command("qbindcode", priority=5, block=True)
 
 
 @qbindcode.handle()
@@ -2241,13 +2692,27 @@ async def qbindcode_handler(
     if verified_retry:
         attempt = None
     else:
-        attempt = get_store().verify_email_challenge(
-            challenge.challenge_id,
-            code_digest(challenge.challenge_id, code, _email_service.config.code_secret),
-        )
+        try:
+            attempt = get_store().verify_email_challenge(
+                challenge.challenge_id,
+                code_digest(
+                    challenge.challenge_id, code, _email_service.config.code_secret
+                ),
+            )
+        except MailConfigurationError:
+            # 密钥缺失属部署事故：拒验并留审计线索，不透出配置细节。
+            logger.error("reason_code=binding.code_refused secret_unconfigured")
+            await qbindcode.finish(
+                _reply(
+                    "### ❌ 本次操作未完成\n\n"
+                    "> 邮箱认证服务未正确配置，已通知 Bot 管理员；数据未改动。",
+                    _personal_action_buttons(user_id, include_unbind=False),
+                )
+            )
     if attempt is not None and not attempt.accepted:
+        # C-11：给动作出口。
         message = {
-            "invalid_code": "验证码不正确，请检查邮件后重试。",
+            "invalid_code": "验证码不对，再输一次，或发 `qbind` 重新收一封。",
             "max_attempts": "验证码尝试次数已用完，请重新发起绑定。",
             "expired": "验证码已过期，请重新发起绑定。",
             "canceled": "验证码请求已失效，请重新发起绑定。",
@@ -2261,7 +2726,7 @@ async def qbindcode_handler(
 
 
     try:
-        verified = await _finalize_personal_email_binding(
+        verified, outcome = await _finalize_personal_email_binding(
             scope, user_id, candidate, challenge.challenge_id,
             verified_retry=verified_retry,
         )
@@ -2269,51 +2734,96 @@ async def qbindcode_handler(
         logger.exception("Personal email mapping succeeded but alias persistence failed")
         await qbindcode.finish(
             _reply(
-                "### ⚠️ GSK 映射已确认，但本地事件别名未保存\n\n"
-                "> 为保持安全，当前事件身份尚未放行；请联系管理员恢复，系统不会自动回退或清除映射。",
+                "### ⚠️ 远端映射已确认，但本地事件别名未保存\n\n"
+                "> 为保持安全，当前事件身份尚未放行；请联系 Bot 管理员恢复，"
+                "系统不会自动回退或清除映射。",
+                _personal_action_buttons(user_id, include_unbind=False),
+            )
+        )
+    except _TakeoverRemoteRefusedError:
+        # C-07：远端拒绝顶替，验证码仍有效。
+        logger.error("Personal takeover refused by remote mapping service")
+        await qbindcode.finish(
+            _reply(
+                "### ❌ 这次转移没执行\n\n"
+                "> 远端映射服务拒绝了本次清理请求。你的验证码仍然有效，"
+                "管理员处理后可直接重发 `qbindcode`。",
                 _personal_action_buttons(user_id, include_unbind=False),
             )
         )
     except BindingConflictError:
+        # C-06：不再直吐内部枚举，给出可执行的下一步。
         logger.exception("QQ email verification hit a personal mapping conflict")
         await qbindcode.finish(
             _reply(
-                "### ❌ 个人映射冲突\n\n"
-                "> 检测到其他 Bot 的有效个人绑定与当前请求不一致，未保存或同步当前绑定。",
+                "### ❌ 这个 QQ 号已绑定在另一个 Bot/会话身份上\n\n"
+                "> 本次没有改动任何数据。请确认 QQ 是否填对；确需转移，"
+                "发给该身份的使用者验证，或管理员执行：批量重同步用户映射 对账。",
                 _personal_action_buttons(user_id, include_unbind=False),
             )
         )
-    except QbindStorageError as error:
+    except QbindStorageError:
         logger.exception("QQ email verification could not finalize personal binding")
         await qbindcode.finish(
             _reply(
-                "### ❌ 邮箱验证未完成\n\n> 本地绑定尚未完成验证；请稍后重试或联系管理员。",
+                "### ❌ 邮箱验证未完成\n\n"
+                "> 本地绑定尚未完成验证；请稍后重试或联系 Bot 管理员。",
                 _personal_action_buttons(user_id, include_unbind=False),
             )
         )
     except GensokyoMappingError:
+        # C-08：政策③保留本地 verified，可重试。
         logger.error("Personal mapping sync after email verification failed")
         await qbindcode.finish(
             _reply(
-                "### ⚠️ GSK 同步失败\n\n"
-                "> 本次绑定未报告成功；尚未完成本地 verified 状态转换，远端结果可能未知，请稍后重试或联系管理员对账。",
+                "### ⚠️ 本地验证已通过（绑定已可用）\n\n"
+                "> 远端映射同步失败，稍后自动重试；"
+                "管理员也可执行：批量重同步用户映射。",
                 _personal_action_buttons(user_id),
             )
         )
     except Exception:
+        # C-14：状态未知不谎报。
         logger.exception("Personal email binding finalization failed unexpectedly")
         await qbindcode.finish(
             _reply(
-                "### ⚠️ 绑定状态未知\n\n"
-                "> 本次操作未报告成功；请联系管理员核对 QBind 与 GSK 状态后再重试。",
+                "### ❌ 本次操作未完成，数据未改动\n\n"
+                "> 可直接重发 `qbindcode` 重试；连续失败请联系 Bot 管理员并附本条时间。",
                 _personal_action_buttons(user_id, include_unbind=False),
+            )
+        )
+    if outcome in {"takeover", "takeover_sync_pending"}:
+        # C-09：顶替成功回执（掩码 + 审计声明）；远端未完成时补 C-02 尾句。
+        takeover_tail = (
+            "\n> ⚠️ 远端映射暂未同步完成，不影响新绑定；"
+            "管理员可用『批量重同步用户映射 对账』补清。"
+            if outcome == "takeover_sync_pending"
+            else ""
+        )
+        await qbindcode.finish(
+            _reply(
+                "### ✅ 转移完成\n\n"
+                f"> 已把 QQ {_mask_qq(candidate)} 的绑定转移到当前身份"
+                "（原绑定已撤销，凭邮箱验证完成，操作已留审计）。"
+                + takeover_tail,
+                _personal_action_buttons(user_id),
+            )
+        )
+    if outcome == "sync_pending":
+        await qbindcode.finish(
+            _reply(
+                "### ⚠️ 本地验证已通过（绑定已可用）\n\n"
+                f"> 已验证 QQ：{_mask_qq(str(verified.canonical_user_id or candidate))}\n"
+                "> 远端映射同步失败，稍后自动重试；"
+                "管理员也可执行：批量重同步用户映射。",
+                _personal_action_buttons(user_id),
             )
         )
     await qbindcode.finish(
         _reply(
-            "### ✅ 个人 QQ 绑定已完成邮箱认证并同步至 GSK\n\n"
+            "### ✅ 个人 QQ 绑定已完成邮箱认证\n\n"
             f"> 已验证 QQ：`{verified.canonical_user_id}`\n"
-            "> 后续群绑定必须由这个 QQ 对应的群主/管理员邮箱完成。",
+            "> 远端映射已同步。后续群绑定必须由这个 QQ 对应的群主/群管理员邮箱完成。",
             _personal_action_buttons(user_id),
         )
     )
@@ -2323,7 +2833,7 @@ async def qbindcode_handler(
 # Personal SUPERUSER verification
 # ---------------------------------------------------------------------------
 
-qbindverify = on_command("qbindverify", permission=SUPERUSER, priority=5, block=False)
+qbindverify = on_command("qbindverify", permission=SUPERUSER, priority=5, block=True)
 
 _PERSONAL_VERIFY_SOURCE = "qbind:superuser"
 
@@ -2456,7 +2966,7 @@ async def qbindverify_handler(event: MessageEvent, arg: Message = CommandArg()):
             "superuser personal verification succeeded but GSK personal mapping conflicts"
         )
         notes.append(
-            "GSK 跨 Bot 映射冲突，需人工对账；本地已验证状态已保留，远端映射未改动。"
+            "远端映射存在跨 Bot 冲突，需人工对账；本地已验证状态已保留，远端映射未改动。"
         )
     except Exception:
         # The local promotion is authoritative and must survive a remote
@@ -2464,7 +2974,7 @@ async def qbindverify_handler(event: MessageEvent, arg: Message = CommandArg()):
         logger.exception(
             "superuser personal verification succeeded but GSK personal sync failed"
         )
-        notes.append("本地已验证，GSK 个人映射同步失败；可稍后重试，本地状态已保留。")
+        notes.append("本地已验证，远端个人映射同步失败；可稍后重试，本地状态已保留。")
 
     group_id = str(getattr(event, "group_id", "") or "").strip()
     if group_id:
@@ -2476,7 +2986,7 @@ async def qbindverify_handler(event: MessageEvent, arg: Message = CommandArg()):
             )
             group = None
             notes.append(
-                "本地已验证，但当前群绑定状态读取失败，未尝试 GSK 成对映射同步。"
+                "本地已验证，但当前群绑定状态读取失败，未尝试远端成对映射同步。"
             )
         if group is not None and group.binding_status == GROUP_VERIFIED:
             try:
@@ -2485,7 +2995,7 @@ async def qbindverify_handler(event: MessageEvent, arg: Message = CommandArg()):
                 logger.exception(
                     "superuser personal verification succeeded but GSK pair sync failed"
                 )
-                notes.append("GSK 成对映射同步失败；本地已验证状态已保留。")
+                notes.append("远端成对映射同步失败；本地已验证状态已保留。")
 
     body = (
         "### ✅ 个人绑定已验证\n\n"
@@ -2505,7 +3015,7 @@ async def qbindverify_handler(event: MessageEvent, arg: Message = CommandArg()):
     )
 
 
-cancel_cmd = on_command("cancel_bind", priority=5, block=False)
+cancel_cmd = on_command("cancel_bind", priority=5, block=True)
 
 
 @cancel_cmd.handle()
@@ -2544,7 +3054,7 @@ async def cancel_handler(event: MessageEvent, arg: Message = CommandArg()):
 # Personal qunbind with ownership and recoverable backend state
 # ---------------------------------------------------------------------------
 
-unbind = on_command("qunbind", priority=5, block=False)
+unbind = on_command("qunbind", priority=5, block=True)
 
 
 def _unbind_parts(value: str) -> tuple[Optional[str], Optional[str], bool]:
@@ -2604,11 +3114,18 @@ async def _execute_personal_unbind(
         return _request_message(failed or request)
 
     try:
-        get_store().complete_personal_unbind(
+        store = get_store()
+        store.complete_personal_unbind(
             bot_scope=scope,
             external_user_id=user_id,
             operation_id=request.request_id,
         )
+        # 解绑链追加远端清理一步（T7）：按行锚置零；拒绝/未知走诚实降级文案。
+        anchor = current.remote_anchor
+        if anchor is None:
+            state = store.get_gsk_sync(scope, user_id, MAPPING_PERSONAL)
+            if state is not None and state.canonical_id == current.canonical_user_id:
+                anchor = state.canonical_id
         await _notify_membership_observer(
             {
                 "operation": "revoke_user",
@@ -2617,10 +3134,14 @@ async def _execute_personal_unbind(
                 "real_user_id": current.canonical_user_id,
             }
         )
-        completed = get_store().complete_confirmation(
-            request.request_id, result_code="unbound"
-        )
-        return _request_message(completed or request)
+        if anchor is None:
+            store.complete_confirmation(request.request_id, result_code="unbound")
+            return C_UNBOUND_CLEAN
+        outcome = await rebind.release_remote(_mapping_client, anchor=anchor)
+        store.complete_confirmation(request.request_id, result_code="unbound")
+        if outcome == rebind.RELEASE_CLEANED:
+            return C_UNBOUND_CLEAN
+        return C_UNBOUND_RESIDUAL
     except QbindStorageError as error:
         logger.exception("QBind local unbind completed but request finalization failed")
         failed = get_store().complete_confirmation(
@@ -2723,6 +3244,53 @@ async def unbind_handler(
     await unbind.finish(
         _reply(result, _personal_action_buttons(user_id, include_unbind=False))
     )
+
+
+# ---------------------------------------------------------------------------
+# Help command
+# ---------------------------------------------------------------------------
+
+qbind_help = on_command("qbind帮助", priority=5, block=True)
+
+# 指令表与 README「指令」一节同源；改动先改 README 再同步这里。
+_HELP_SECTIONS = (
+    (
+        "个人",
+        "qbind <QQ号> → qbindcode <验证码>；qunbind；cancel_bind；confirm_bind（仅旧模式）",
+    ),
+    (
+        "群组",
+        "qgbind <真实群号> → qgconfirm → qgcode；qgstatus；qgcancel；qgrebind；qgunbind",
+    ),
+    (
+        "Bot 管理员",
+        "qbindverify <QQ号>；qgverify [真实群号]；批量重同步用户映射 [执行|对账[ 执行]]；"
+        "qbindaudit <QQ号>",
+    ),
+)
+
+
+@qbind_help.handle()
+async def qbind_help_handler(event: MessageEvent, matcher: Matcher) -> None:
+    """紧凑帮助（≤15 行）；QBIND_HELP_IMAGE=on 时优先图片，渲染失败回退文本。"""
+
+    lines = ["### 📘 QBind 命令一览"]
+    for title, body in _HELP_SECTIONS:
+        lines.append(f"> {title}：{body}")
+    lines.append("> 个人绑定两步走：qbind 直接发码 → qbindcode 输码生效；旧绑定自动接管。")
+    text = "\n".join(lines)
+    if config.help_image_enabled():
+        try:
+            htmlrender = require("nonebot_plugin_htmlrender")
+            render = getattr(htmlrender, "get_pic_by_text", None)
+            if callable(render):
+                image = await render(text)
+                if image:
+                    await matcher.send(MessageSegment.image(image))
+                    await matcher.finish("📘 上图为本机器人身份绑定指令一览。")
+        except Exception:
+            logger.warning("reason_code=help_image_fallback", exc_info=True)
+    await matcher.finish(_reply(text))
 
 
 # ---------------------------------------------------------------------------

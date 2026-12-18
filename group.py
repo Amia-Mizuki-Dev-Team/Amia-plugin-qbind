@@ -1,10 +1,12 @@
 """QGroupBind models, resolvers and commands.
 
 QGroupBind follows the same normal-use contract as personal QBind. A group
-operator can submit the real group number. QGroupBind stores that relation in
-its own Bot-scoped database, which is the source used by the backend and the
-binding gate. In legacy mode ``declared`` is usable for compatibility; when
-QQ-mail verification is enabled, ordinary group features require ``verified``.
+operator (群主/群管理员/Bot 管理员) can submit the real group number for the
+current group. QGroupBind stores that relation in its own Bot-scoped database,
+which is the source used by the backend and the binding gate. Group business
+features require BOTH the operator's personal binding and the group binding to
+be ``verified`` and their remote mappings paired-synced; ``declared`` rows are
+never exposed as identities, in any mode (政策①双 verified 强制).
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from nonebot.permission import SUPERUSER
 
 from .failure_log import install_failure_handler
 from .gensokyo import GensokyoMappingClient, GensokyoMappingError
+from . import rebind
 from .mail import MailConfigurationError, MailDeliveryError, code_digest
 from .storage import (
     BindingConflictError,
@@ -33,6 +36,7 @@ from .storage import (
     GROUP_REVOKED,
     GROUP_VERIFIED,
     GroupBinding,
+    MAPPING_GROUP,
     QbindStorageError,
     REQUEST_CANCELED,
     REQUEST_BACKEND_UNKNOWN,
@@ -140,29 +144,30 @@ class GensokyoGroupVerifier:
             resolved = await self.client.resolve_group_user(
                 context.virtual_group_id, context.requested_by_user_id
             )
-        except GensokyoMappingError as error:
+        except GensokyoMappingError:
             logger.exception("group verification lookup failed")
+            # 细节只进日志；reason 会流到 qgstatus 的「原因」展示位。
             return GroupVerificationResult(
                 status="pending",
                 source="gensokyo:type11:consistency_only",
-                reason=str(error),
+                reason="远端映射核对暂不可用，请稍后重试或联系 Bot 管理员",
             )
         if resolved.real_group_id != context.requested_real_group_id:
             return GroupVerificationResult(
                 status="rejected",
                 source="gensokyo:type11:consistency_only",
-                reason="type=11 returned a group value inconsistent with the request",
+                reason="远端映射核对返回的真实群号与申请不一致",
             )
         if verified_user_id and resolved.real_user_id != verified_user_id:
             return GroupVerificationResult(
                 status="rejected",
                 source="gensokyo:type11:consistency_only",
-                reason="type=11 returned a user value inconsistent with QBind",
+                reason="远端映射核对返回的真实用户与已有绑定不一致",
             )
         return GroupVerificationResult(
             status="pending",
             source="gensokyo:type11:consistency_only",
-            reason="type=11 is a consistency lookup, not ownership proof",
+            reason="远端核对只是一致性检查，不能单独证明群号归属；仍需邮箱验证或可信审核",
         )
 
 
@@ -228,19 +233,38 @@ def _context(event: Any) -> Optional[tuple[str, str, str]]:
     return scope, user_id, str(group_id).strip()
 
 
-def _is_superuser(user_id: str) -> bool:
+def is_bot_superuser(user_id: str) -> bool:
+    """Bot 管理员（superusers 配置）——与「群管理员」是两个概念（SPEC-15.1）。"""
+
     configured = getattr(get_driver().config, "superusers", set()) or set()
     if isinstance(configured, str):
         configured = {configured}
     return user_id in {str(value) for value in configured}
 
 
-def _has_group_operator_access(event: Any, user_id: str) -> bool:
-    if _is_superuser(user_id):
+def is_group_operator(event: Any, user_id: str) -> bool:
+    """群操作门禁单点：Bot 管理员或群主/群管理员（b7af40d 语义不变）。"""
+
+    if is_bot_superuser(user_id):
         return True
     sender = getattr(event, "sender", None)
     role = str(getattr(sender, "role", "")).lower()
     return role in {"admin", "owner"}
+
+
+def is_group_owner_or_superuser(event: Any, user_id: str) -> bool:
+    """代撤专属判定：群主或 Bot 管理员，防管理员互顶请求刷屏（r2 §C-①）。"""
+
+    if is_bot_superuser(user_id):
+        return True
+    sender = getattr(event, "sender", None)
+    role = str(getattr(sender, "role", "")).lower()
+    return role == "owner"
+
+
+# 旧私有名保留为兼容别名（SPEC-3.5 禁改义），新代码一律引用上面的新名。
+_is_superuser = is_bot_superuser
+_has_group_operator_access = is_group_operator
 
 
 def _validate_real_group_id(value: str) -> Optional[str]:
@@ -497,14 +521,14 @@ def _group_conflict_message(request: ConfirmationRequest) -> str:
                 "### ⚠️ 该真实群号已被其他群绑定占用\n\n"
                 f"> 真实群号：`{candidate}`\n"
                 "> 这个群号当前挂在别的群绑定上，本群无法直接绑定。\n"
-                f"> 请由群主/管理员发送 `qgunbind {candidate}`，"
-                "确认撤销后再重新 `qgbind <真实群号>`。"
+                f"> 本群群主/群管理员可发送 `qgunbind {candidate}` 预览占用；"
+                "跨群释放的执行需 Bot 管理员确认，之后再重新 `qgbind <真实群号>`。"
             )
         return (
             "### ⚠️ 该真实群号已被其他群绑定占用\n\n"
             "> 这个群号当前挂在别的群绑定上，本群无法直接绑定。\n"
-            "> 请由群主/管理员发送 `qgunbind <真实群号>`，"
-            "确认撤销后再重新 `qgbind <真实群号>`。"
+            "> 请由群主/群管理员发送 `qgunbind <真实群号>` 预览，"
+            "跨群释放的执行需 Bot 管理员确认后再重新 `qgbind <真实群号>`。"
         )
     if "a verified mapping already exists" in error:
         return (
@@ -526,23 +550,41 @@ def _request_result_message(request: ConfirmationRequest) -> str:
         )
     if request.result_code == "declared":
         return (
-            "✅ 真实群号已保存到当前 Bot 的 QGroupBind 本地声明。\n"
-            "⚠️ 声明不会写入 GSK，也不会放行群业务；需要可信验证并完成同 Bot 双 verified 映射同步。"
+            "✅ 真实群号已保存到本群（本地声明，尚未生效）。\n"
+            "继续完成群管理员邮箱验证（qgcode），或由 Bot 管理员执行可信审核。"
         )
     if request.result_code == "verified":
-        return "✅ QBind 本地群绑定已验证；GSK 映射仍须等待同 Bot 个人绑定 verified 后成对同步。"
+        return "✅ 本群群绑定已在本地验证；待同 Bot 个人绑定验证完成后成对同步远端映射。"
     if request.result_code == "verified_synced":
-        return "✅ 群绑定已验证，个人与群 GSK type=5 映射均已明确同步。"
+        return "✅ 群绑定已验证，个人与群的远端映射均已明确同步。"
+    if request.result_code == "group_verified_sync_pending":
+        # C-10：修 #29 后的新结果码，收据与库态一致。
+        return (
+            "✅ 群绑定已在本地生效；远端映射同步未完成，"
+            "管理员可执行：批量重同步用户映射 对账 查看。"
+        )
     if request.result_code == "pending_verification":
         return "⏳ 请求已记录，但真实群号仍待可信来源审核；当前不会向其他插件提供该群号。"
     if request.result_code == "conflict":
         return _group_conflict_message(request)
     if request.result_code == "revoked":
-        return "✅ QBind 本地群绑定已撤销；GSK type=5 不提供可靠删除，远端映射需显式对账。"
+        return (
+            "✅ 本地群绑定已撤销，历史记录已保留；远端映射正在清理，"
+            "如需核对，管理员可执行：批量重同步用户映射 对账"
+        )
     if request.result_code == "failed":
-        return "❌ QGroupBind 本地状态更新失败，未报告为成功；请稍后重试或联系管理员检查数据库。"
+        return (
+            "❌ 本次群操作未完成，数据未改动。可稍后重试同一命令；"
+            "连续失败请把本条转给 Bot 管理员。"
+        )
+    if request.result_code == "operator_canceled":
+        # C-19：被代撤者的被动感知口径。
+        return (
+            "ℹ️ 你上次的群绑定请求已由群管理角色撤销（原因见 qgstatus 时间线）。"
+            "如不认可，请联系群主核实。"
+        )
     if request.result_code == "backend_applied_unrecorded":
-        return "⚠️ 外部状态更新了，但 QGroupBind 本地记录未完整保存；请联系管理员恢复，暂不报告为完全成功。"
+        return "⚠️ 外部状态更新了，但 QGroupBind 本地记录未完整保存；请联系 Bot 管理员恢复，暂不报告为完全成功。"
     if request.status == REQUEST_EXPIRED:
         return "⏰ 群绑定确认已过期，请重新发起。"
     if request.status == REQUEST_CANCELED:
@@ -659,7 +701,7 @@ async def ensure_group_bound(event: Any, bot: Bot) -> bool:
             event,
             _message(
                 "### 🔒 当前群身份暂不可用\n\n"
-                "> 当前 Bot 下个人与群绑定必须都为 verified，且两项 GSK 映射均明确同步成功；本次业务请求未执行。"
+                "> 当前 Bot 下个人与群绑定都必须通过验证，且两项远端映射均明确同步成功；本次业务请求未执行。"
             ),
         )
         return False
@@ -737,14 +779,11 @@ async def _confirm_group_bind(
         return _request_result_message(expired or request)
     from . import email_verification_required
 
-    if not _has_group_operator_access(event, user_id):
-        if email_verification_required():
-            raise PermissionError(
-                "邮箱认证模式下只有当前群主/管理员或 Bot SUPERUSER 可以确认，"
-                "验证码将发送到操作者本人已认证的 QQ 邮箱"
-            )
+    if not is_group_operator(event, user_id):
+        # C-17 统一模板（PermissionError 文本会直接进 qgconfirm/qgcode 回执）。
         raise PermissionError(
-            "only the current group owner/admin or Bot SUPERUSER may confirm"
+            "这项操作需要群主或群管理员身份。可先用 qgstatus 查看本群绑定状态，"
+            "或请群主/群管理员继续"
         )
     if not _personal_email_ready(scope, user_id):
         raise PermissionError(
@@ -820,7 +859,7 @@ async def _confirm_group_bind(
         )
         return _request_result_message(failed or request)
 
-    from . import email_verification_required, get_verified_qq, start_email_challenge
+    from . import get_verified_qq, start_email_challenge
 
     if email_verification_required() and result.status in {"declared", "verified"}:
         operator_qq = get_verified_qq(user_id, scope)
@@ -861,17 +900,14 @@ async def _confirm_group_bind(
             return _request_result_message(failed or request)
         except (MailConfigurationError, MailDeliveryError) as error:
             logger.warning("group email challenge could not be delivered: %s", error)
-            failed = store.complete_confirmation(
+            store.complete_confirmation(
                 request.request_id,
                 result_code="failed",
                 status=REQUEST_FAILED,
-                error=str(error),
+                error="email_send_failed",
             )
-            return (
-                "❌ 群绑定 QQ 邮箱验证码发送失败。\n"
-                f"> {error}\n"
-                "> 当前没有把群绑定报告为成功，请修复邮箱配置后重新发起。"
-            ) if failed is not None else str(error)
+            # C-12 同族：不透出异常细节。
+            return "❌ 验证码邮件发送失败，本次没有改动群绑定。已通知 Bot 管理员。"
         store.complete_confirmation(request.request_id, result_code="email_pending")
         return (
             "📩 群绑定 QQ 邮箱验证已发起。\n"
@@ -915,14 +951,24 @@ async def _confirm_group_bind(
             try:
                 await sync_verified_pair(scope, user_id, group_id)
             except Exception:
+                # 修 #29：群 verified 已生效则保留（政策③），不再写
+                # 「本地状态更新失败」这种与库态矛盾的收据。
                 logger.exception("verified group mapping could not be synchronized")
-                failed = store.complete_confirmation(
-                    request.request_id,
-                    result_code="failed",
-                    status=REQUEST_FAILED,
-                    error="verified GSK pair synchronization failed or is unknown",
+                store.mark_remote_sync_error(
+                    bot_scope=scope,
+                    external_id=group_id,
+                    mapping_kind=MAPPING_GROUP,
+                    reason_code="group_verified_sync_pending",
+                    operation_id=request.request_id,
                 )
-                return _request_result_message(failed or request)
+                store.complete_confirmation(
+                    request.request_id,
+                    result_code="group_verified_sync_pending",
+                )
+                return (
+                    "✅ 群绑定已在本地生效；远端映射同步未完成，"
+                    "管理员可执行：批量重同步用户映射 对账 查看。"
+                )
             completed = store.complete_confirmation(
                 request.request_id, result_code="verified_synced"
             )
@@ -1005,7 +1051,7 @@ async def _confirm_group_bind(
         return _request_result_message(completed or request)
 
 
-qgbind = on_command("qgbind", priority=5, block=False)
+qgbind = on_command("qgbind", priority=5, block=True)
 
 
 @qgbind.handle()
@@ -1016,18 +1062,14 @@ async def qgbind_handler(
     if context is None:
         await qgbind.finish(_message("### ❌ 无法发起群绑定\n\n> `qgbind` 只能在群聊中使用。"))
     scope, user_id, group_id = context
-    from . import email_verification_required
-
-    if not _has_group_operator_access(event, user_id):
-        detail = "> 只有当前群主/管理员或 Bot SUPERUSER 可以发起群绑定。"
-        if email_verification_required():
-            detail += (
-                "\n> 邮箱模式下验证码只发送到操作者本人已认证的 QQ 邮箱，"
-                "不会发送到群内。"
-            )
+    if not is_group_operator(event, user_id):
+        # C-17 统一模板：说人话 + 下一步动作 + 命令名。
         await qgbind.finish(
             _message(
-                f"### ❌ 没有群绑定权限\n\n{detail}",
+                "### ❌ 没有操作权限\n\n"
+                "> 这项操作需要群主或群管理员身份。"
+                "你可以先用 `qgstatus` 查看本群绑定状态，"
+                "或请群主/群管理员执行：`qgbind <真实群号>`",
                 _group_action_buttons(include_status=True),
             )
         )
@@ -1124,8 +1166,8 @@ async def qgbind_handler(
             f"> 当前虚拟群：`{group_id}`\n"
             f"> 当前群名称：`{group_name or '未读取到'}`\n"
             f"> 待绑定真实群号：`{candidate}`\n\n"
-            "> 确认后只会保存 QBind 本地声明；声明不会写入 GSK 或放行群业务。"
-            "群业务需要当前 Bot 下个人与群都 verified，并完成两次 type=5 同步。\n"
+            "> 确认后只会保存本群声明，暂不生效；"
+            "群业务需要个人与群都通过验证并同步远端映射。\n"
             "> ⏰ 请求五分钟内有效。",
             [
                 [
@@ -1149,7 +1191,7 @@ async def qgbind_handler(
     )
 
 
-qgrebind = on_command("qgrebind", priority=5, block=False)
+qgrebind = on_command("qgrebind", priority=5, block=True)
 
 
 @qgrebind.handle()
@@ -1160,18 +1202,14 @@ async def qgrebind_handler(
     if context is None:
         await qgrebind.finish(_message("### ❌ 无法申请换绑\n\n> `qgrebind` 只能在群聊中使用。"))
     scope, user_id, group_id = context
-    from . import email_verification_required
-
-    if not _has_group_operator_access(event, user_id):
-        detail = "> 只有当前群主/管理员或 Bot SUPERUSER 可以申请换绑。"
-        if email_verification_required():
-            detail += (
-                "\n> 邮箱模式下验证码只发送到操作者本人已认证的 QQ 邮箱，"
-                "不会发送到群内。"
-            )
+    if not is_group_operator(event, user_id):
+        # C-17 统一模板。
         await qgrebind.finish(
             _message(
-                f"### ❌ 没有群换绑权限\n\n{detail}",
+                "### ❌ 没有操作权限\n\n"
+                "> 这项操作需要群主或群管理员身份。"
+                "你可以先用 `qgstatus` 查看本群绑定状态，"
+                "或请群主/群管理员执行：`qgrebind <真实群号>`",
                 _group_action_buttons(include_status=True),
             )
         )
@@ -1237,7 +1275,7 @@ async def qgrebind_handler(
     )
 
 
-qgconfirm = on_command("qgconfirm", priority=5, block=False)
+qgconfirm = on_command("qgconfirm", priority=5, block=True)
 
 
 @qgconfirm.handle()
@@ -1327,7 +1365,7 @@ async def qgconfirm_handler(
     )
 
 
-qgcode = on_command("qgcode", priority=5, block=False)
+qgcode = on_command("qgcode", priority=5, block=True)
 
 
 @qgcode.handle()
@@ -1347,12 +1385,13 @@ async def qgcode_handler(
                 "> 当前部署仍使用本地声明模式。"
             )
         )
-    if not _has_group_operator_access(event, user_id):
+    if not is_group_operator(event, user_id):
+        # C-20：不再带内部词，给「转交发起人」的可执行出口。
         await qgcode.finish(
             _message(
-                "### ❌ 没有群邮箱认证权限\n\n"
-                "> 只有当前群主/管理员或 Bot SUPERUSER 可以提交验证码。\n"
-                "> 验证码只发送到操作者本人已认证的 QQ 邮箱，其他人不能代填。",
+                "### ❌ 不能提交这个验证码\n\n"
+                "> 验证码只能由发起本次绑定的群主/群管理员本人提交。"
+                "请把收到的 6 位码转给发起人，由他发送 `qgcode <6位码>`。",
                 _group_action_buttons(include_status=True),
             )
         )
@@ -1448,11 +1487,20 @@ async def qgcode_handler(
     try:
         await sync_verified_pair(scope, user_id, group_id)
     except Exception:
-        logger.exception("group QQ verification succeeded but GSK pair sync failed")
+        # 政策③：群 verified 保留，标记可重试，回执给管理员入口（C-10 族）。
+        logger.exception("group QQ verification succeeded but remote pair sync failed")
+        _store().mark_remote_sync_error(
+            bot_scope=scope,
+            external_id=group_id,
+            mapping_kind=MAPPING_GROUP,
+            reason_code="group_verified_sync_pending",
+            operation_id=challenge.challenge_id,
+        )
         await qgcode.finish(
             _message(
-                "### ⚠️ 群邮箱已验证，但 GSK 成对映射同步失败\n\n"
-                "> 群业务已阻断，远端结果可能未知；请管理员显式对账后再恢复。",
+                "### ⚠️ 群绑定已在本地生效\n\n"
+                "> 远端映射同步未完成，管理员可执行："
+                "批量重同步用户映射 对账 查看。",
                 _group_action_buttons(include_status=True, include_bind=True),
             )
         )
@@ -1476,7 +1524,7 @@ async def qgcode_handler(
     summary = (
         "✅ 群绑定 QQ 邮箱认证完成\n"
         f"当前群：{group_label}\n"
-        "个人与群 verified 映射已同步；其他用户仍需完成个人 verified 绑定。\n"
+        "个人与群的远端映射已同步生效；其他用户仍需完成各自的个人绑定。\n"
         "发送 qgstatus 可查看状态与操作按钮。"
     )
     try:
@@ -1490,7 +1538,7 @@ async def qgcode_handler(
     await qgcode.finish()
 
 
-qgverify = on_command("qgverify", permission=SUPERUSER, priority=5, block=False)
+qgverify = on_command("qgverify", permission=SUPERUSER, priority=5, block=True)
 
 
 @qgverify.handle()
@@ -1590,12 +1638,21 @@ async def qgverify_handler(event: GroupMessageEvent, arg: Message = CommandArg()
         )
     except Exception:
         logger.exception(
-            "superuser group verification succeeded but GSK pair sync failed"
+            "superuser group verification succeeded but remote pair sync failed"
+        )
+        # 政策③：本地 verified 保留 + sync_pending 可重试（与邮箱链同一口径）。
+        _store().mark_remote_sync_error(
+            bot_scope=scope,
+            external_id=group_id,
+            mapping_kind=MAPPING_GROUP,
+            reason_code="group_verified_sync_pending",
+            operation_id=verified.virtual_group_id,
         )
         await qgverify.finish(
             _message(
-                "### ⚠️ 本地已验证，但 GSK 成对映射同步失败\n\n"
-                "> 本地群绑定状态已保留为已验证；远端结果可能未知，请显式对账后再恢复。",
+                "### ⚠️ 本地已验证，但远端成对映射同步失败\n\n"
+                "> 本地群绑定状态已保留；管理员可执行："
+                "批量重同步用户映射 对账 查看。",
                 _group_action_buttons(include_status=True),
             )
         )
@@ -1611,13 +1668,35 @@ async def qgverify_handler(event: GroupMessageEvent, arg: Message = CommandArg()
             "### ✅ 群绑定已验证\n\n"
             f"> 真实群号：`{verified.real_group_id}`\n"
             f"> 验证来源：`{verified.verification_source}`\n"
-            "> SUPERUSER 裁定只代表本地可信验证，不等同于操作者本人 QQ 邮箱认证。",
+            "> Bot 管理员裁定只代表本地可信验证，不等同于操作者本人 QQ 邮箱认证。",
             _group_action_buttons(include_status=True),
         )
     )
 
 
-qgcancel = on_command("qgcancel", priority=5, block=False)
+qgcancel = on_command("qgcancel", priority=5, block=True)
+
+
+def _cancel_delegation_allowed(event: Any, user_id: str) -> bool:
+    """r2 §B-3 代撤判定：默认仅群主/Bot 管理员可代撤他人 pending 请求。"""
+
+    from . import config
+
+    mode = config.group_cancel_delegation()
+    if mode == "off":
+        return False
+    if mode == "operators":
+        return is_group_operator(event, user_id)
+    return is_group_owner_or_superuser(event, user_id)
+
+
+def _actor_label(user_id: str) -> str:
+    """代撤回执里的操作者标签：只保留尾 4 位，避免整串 ID 刷屏。"""
+
+    text = str(user_id).strip()
+    if len(text) <= 4:
+        return text[:1] + "∗" * max(1, len(text) - 1)
+    return "∗" * (len(text) - 4) + text[-4:]
 
 
 @qgcancel.handle()
@@ -1634,16 +1713,50 @@ async def qgcancel_handler(event: GroupMessageEvent, arg: Message = CommandArg()
                 _group_action_buttons(include_status=True),
             )
         )
+    store = _store()
     request = None
     if token:
-        request = _store().get_confirmation(token)
+        request = store.get_confirmation(token)
         if request is None or not _request_matches(
             request,
             kind=request.request_kind,
             scope=scope,
             user_id=user_id,
             group_id=group_id,
-        ) or request.request_kind not in {"group_bind", "group_rebind"}:
+        ):
+            if (
+                request is not None
+                and request.request_kind in {"group_bind", "group_rebind"}
+                and request.bot_scope == scope
+                and request.external_group_id == group_id
+                and request.actor_user_id != user_id
+            ):
+                # r2 §B-3：本群他人 pending 请求的代撤分支（审计走 storage）。
+                if request.status != REQUEST_PENDING or not _cancel_delegation_allowed(
+                    event, user_id
+                ):
+                    await qgcancel.finish(
+                        _message(
+                            "### ❌ 没有操作权限\n\n"
+                            "> 这项操作需要群主身份（或 Bot 管理员）。"
+                            "你可以先用 `qgstatus` 查看本群绑定状态。",
+                            _group_action_buttons(include_status=True),
+                        )
+                    )
+                store.cancel_confirmation(
+                    request.request_id,
+                    result_code="operator_canceled",
+                    actor_user_id=user_id,
+                    operation_id=request.request_id,
+                )
+                # C-18：代撤成功回执。
+                await qgcancel.finish(
+                    _message(
+                        f"✅ 已撤销 {_actor_label(request.actor_user_id)} 发起的待确认请求"
+                        "（你是本群管理角色）。需要重新发起：`qgbind <真实群号>`",
+                        _group_action_buttons(include_status=True, include_bind=True),
+                    )
+                )
             await qgcancel.finish(
                 _message(
                     "### ❌ 取消失败\n\n> 该取消请求不属于当前 Bot、用户或群。",
@@ -1651,12 +1764,12 @@ async def qgcancel_handler(event: GroupMessageEvent, arg: Message = CommandArg()
                 )
             )
     else:
-        request = _store().find_confirmation(
+        request = store.find_confirmation(
             request_kind="group_bind",
             bot_scope=scope,
             actor_user_id=user_id,
             external_group_id=group_id,
-        ) or _store().find_confirmation(
+        ) or store.find_confirmation(
             request_kind="group_rebind",
             bot_scope=scope,
             actor_user_id=user_id,
@@ -1669,7 +1782,7 @@ async def qgcancel_handler(event: GroupMessageEvent, arg: Message = CommandArg()
                 _group_action_buttons(include_bind=True),
             )
         )
-    canceled = _store().cancel_confirmation(request.request_id)
+    canceled = store.cancel_confirmation(request.request_id)
     await qgcancel.finish(
         _message(
             _request_result_message(canceled or request),
@@ -1678,7 +1791,7 @@ async def qgcancel_handler(event: GroupMessageEvent, arg: Message = CommandArg()
     )
 
 
-qgstatus = on_command("qgstatus", priority=5, block=False)
+qgstatus = on_command("qgstatus", priority=5, block=True)
 
 
 @qgstatus.handle()
@@ -1695,7 +1808,7 @@ async def qgstatus_handler(event: GroupMessageEvent):
                 _group_action_buttons(include_bind=True),
             )
         )
-    can_view_candidate = _has_group_operator_access(event, user_id)
+    can_view_candidate = is_group_operator(event, user_id)
     real_id = record.real_group_id if can_view_candidate else None
     details = [
         f"当前虚拟群：`{group_id}`",
@@ -1751,12 +1864,17 @@ async def _qgunbind_real_preview(*, scope: str, user_id: str, real_id: str) -> N
         f"> 当前占用记录：{len(rows)} 条",
     ]
     lines.extend(
-        f"> 占位虚拟群：`{row.virtual_group_id}`（状态 `{row.binding_status}`）"
+        f"> 占位虚拟群：`{row.virtual_group_id}`（状态 `{_status_label(row.binding_status)}`）"
         for row in rows[:5]
     )
     if len(rows) > 5:
         lines.append(f"> 其余 {len(rows) - 5} 条占位记录未列出。")
-    lines.append("> 撤销后该真实群号可以重新绑定；请确认这不是你正在使用的群。")
+    lines.append(
+        "> 撤销后该真实群号可以重新绑定；请确认这不是你正在使用的群。"
+    )
+    if not is_bot_superuser(user_id):
+        # C-16 前置说明：预览只读开放，执行步需 Bot 管理员。
+        lines.append("> 本预览仅展示占用；确认撤销的执行需要 Bot 管理员。")
     await qgunbind.finish(
         _message(
             "\n".join(lines),
@@ -1785,6 +1903,15 @@ async def _qgunbind_real_preview(*, scope: str, user_id: str, real_id: str) -> N
 async def _qgunbind_real_execute(*, scope: str, user_id: str, real_id: str) -> None:
     """Revoke every active binding that still claims ``real_id``."""
 
+    # r2 §B-2 收紧：跨群释放执行步收归 Bot 管理员（预览只读，仍对 operator 开放）。
+    if not is_bot_superuser(user_id):
+        await qgunbind.finish(
+            _message(
+                "❌ 这个群号被其它群的绑定占用，跨群释放需要 Bot 管理员。\n"
+                "> 请把本条转给 Bot 管理员执行 `qgunbind confirm <群号>`；"
+                "本群自身的解绑你随时可以做：`qgunbind`"
+            )
+        )
     try:
         rows = _store().list_groups_by_real(scope, real_id)
     except QbindStorageError:
@@ -1799,6 +1926,7 @@ async def _qgunbind_real_execute(*, scope: str, user_id: str, real_id: str) -> N
         await qgunbind.finish(_real_revoke_empty_message())
     revoked_count = 0
     skipped_count = 0
+    residual_count = 0
     try:
         for row in rows:
             try:
@@ -1825,6 +1953,15 @@ async def _qgunbind_real_execute(*, scope: str, user_id: str, real_id: str) -> N
                 row.virtual_group_id,
                 revoked.version,
             )
+            if row.remote_anchor:
+                # 撤销链带远端清理；失败不谎报，计入残留。
+                outcome = await rebind.release_remote(
+                    get_group_mapping_client(),
+                    anchor=row.remote_anchor,
+                    kind=MAPPING_GROUP,
+                )
+                if outcome != rebind.RELEASE_CLEANED:
+                    residual_count += 1
             from . import _notify_membership_observer
 
             await _notify_membership_observer(
@@ -1849,13 +1986,19 @@ async def _qgunbind_real_execute(*, scope: str, user_id: str, real_id: str) -> N
             "### ✅ 已按真实群号撤销群绑定\n\n"
             f"> 真实群号：`{real_id}`\n"
             f"> 已撤销 {revoked_count} 条，跳过 {skipped_count} 条（状态已变化）\n"
-            "> GSK type=5 不提供可靠删除，远端映射需显式对账；群绑定历史已保留。",
+            + (
+                f"> {residual_count} 条远端映射未能即时清除（不影响新绑定）；"
+                "请转给 Bot 管理员处理。\n"
+                if residual_count
+                else ""
+            )
+            + "群绑定历史已保留。",
             _group_action_buttons(include_status=True, include_bind=True),
         )
     )
 
 
-qgunbind = on_command("qgunbind", priority=5, block=False)
+qgunbind = on_command("qgunbind", priority=5, block=True)
 
 
 @qgunbind.handle()
@@ -1864,11 +2007,14 @@ async def qgunbind_handler(event: GroupMessageEvent, arg: Message = CommandArg()
     if context is None:
         await qgunbind.finish(_message("### ❌ 无法申请群解绑\n\n> `qgunbind` 只能在群聊中使用。"))
     scope, user_id, group_id = context
-    if not _has_group_operator_access(event, user_id):
+    if not is_group_operator(event, user_id):
+        # C-17 统一模板。
         await qgunbind.finish(
             _message(
-                "### ❌ 没有群解绑权限\n\n"
-                "> 只有当前群主/管理员或 Bot SUPERUSER 可以申请群解绑。",
+                "### ❌ 没有操作权限\n\n"
+                "> 这项操作需要群主或群管理员身份。"
+                "你可以先用 `qgstatus` 查看本群绑定状态，"
+                "或请群主/群管理员执行：`qgunbind`",
                 _group_action_buttons(include_status=True),
             )
         )
@@ -2023,11 +2169,26 @@ async def qgunbind_handler(event: GroupMessageEvent, arg: Message = CommandArg()
             "real_group_id": current.real_group_id or revoked.real_group_id,
         }
     )
+    remote_residue = False
+    if current.remote_anchor:
+        # 撤销链带远端清理（type=5 置零）；拒绝/未知不谎报。
+        outcome = await rebind.release_remote(
+            get_group_mapping_client(),
+            anchor=current.remote_anchor,
+            kind=MAPPING_GROUP,
+        )
+        remote_residue = outcome != rebind.RELEASE_CLEANED
     completed = _store().complete_confirmation(request.request_id, result_code="revoked")
     await qgunbind.finish(
         _message(
-            f"✅ QBind 本地群绑定已撤销（版本 {revoked.version}）。\n"
-            "GSK type=5 不提供可靠删除，远端映射需显式对账；群绑定历史已保留，成员个人身份未受影响。"
+            f"✅ 本地群绑定已撤销（版本 {revoked.version}），历史记录已保留。\n"
+            + (
+                "远端映射暂未清除（不影响新绑定）；"
+                "请转给 Bot 管理员处理。\n"
+                if remote_residue
+                else "成员个人身份未受影响。\n"
+            )
+            + "如需核对远端映射，管理员可执行：批量重同步用户映射 对账"
             + (f"\n{_request_result_message(completed)}" if completed else ""),
             _group_action_buttons(include_status=True, include_bind=True),
         )
@@ -2049,8 +2210,14 @@ __all__ = [
     "get_group_mapping_client",
     "get_group_verifier",
     "get_real_group",
+    "is_bot_superuser",
     "is_group_bound",
+    "is_group_operator",
+    "is_group_owner_or_superuser",
     "resolve_group_identity",
     "set_group_verifier",
     "set_group_mapping_client",
+    # 兼容旧私有名导出（SPEC-3.5：保留旧名，新代码用新名）。
+    "_is_superuser",
+    "_has_group_operator_access",
 ]
