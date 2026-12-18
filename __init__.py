@@ -94,7 +94,38 @@ __plugin_meta__ = PluginMetadata(
         "qbind <QQ号> / qunbind / qgbind <群号> / qgstatus / "
         "get_real_qq(), get_real_group(), resolve_context_identity()"
     ),
-    extra={"menu_hide": True, "hide": True},
+    extra={
+        # Plan06 变更A/B5：17 个 on_command 实扫登记（__init__.py 9 + group.py 8）；
+        # 旧隐藏键 menu_hide/hide 按「自家仓不写旧键」原则移除，改由 menu_meta 决定可见性。
+        "menu_meta": {
+            "family": "amia",
+            "group": "身份",
+            "order": 50,
+        },
+        "menu_data": [
+            {
+                "func": "个人身份绑定",
+                "trigger_method": "指令",
+                "trigger_condition": "qbind / confirm_bind / cancel_bind / qunbind / qbindcode / qbind帮助",
+                "brief_des": "绑定、确认、解绑 QQ 与平台账号映射",
+                "detail_des": "qbind <QQ号> 发起绑定；confirm_bind 确认；cancel_bind 中断流程；qunbind 解绑；qbindcode 获取验证码；qbind帮助 查看说明"
+            },
+            {
+                "func": "群身份绑定",
+                "trigger_method": "指令",
+                "trigger_condition": "qgbind / qgconfirm / qgcode / qgstatus / qgrebind / qgcancel / qgunbind / qgverify",
+                "brief_des": "绑定与查询群空间内的账号映射",
+                "detail_des": "qgbind <群号> 发起群绑定；qgconfirm 确认；qgcode 取验证码；qgstatus 查状态；qgrebind 换绑；qgcancel/qgunbind 取消或解绑；qgverify 管理员核验"
+            },
+            {
+                "func": "绑定管理审计",
+                "trigger_method": "指令",
+                "trigger_condition": "qbindverify / qbindaudit / 批量重同步用户映射",
+                "brief_des": "管理员核验、顶替审计与映射重同步",
+                "detail_des": "qbindverify 核验绑定；qbindaudit <QQ号> 查顶替审计链；批量重同步用户映射 预览/执行/对账批量重建映射（均为管理员权限）"
+            },
+        ],
+    },
 )
 
 
