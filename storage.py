@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -105,6 +106,9 @@ class PersonalBinding:
     updated_at: str
     version: int
     last_error: Optional[str]
+    # 远端 type=5 行的当前锚点（最近一次成功写入的 real 值；从未同步则 None）。
+    # virtual 只是业务键，不再假设它是 GSK 行锚（设计 §3.3）。
+    remote_anchor: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -122,6 +126,22 @@ class GroupBinding:
     updated_at: str
     version: int
     last_error: Optional[str]
+    remote_anchor: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ReplacementEvent:
+    """顶替业务取证行：谁顶替谁、凭据与远端去向（明文风格，同 group_binding_history）。"""
+
+    event_id: int
+    bot_scope: str
+    canonical_user_id: str
+    old_external_user_id: str
+    old_binding_status: str
+    new_external_user_id: str
+    email_challenge_id: Optional[str]
+    remote_action: Optional[str]
+    created_at: str
 
 
 @dataclass(frozen=True)
@@ -139,7 +159,8 @@ class GskSyncState:
     QBind rewrites GSK mappings only when the recorded ``(canonical_id,
     local_version)`` no longer matches the live binding row, because a repeat
     write of an existing value is rejected by Gensokyo rather than being
-    idempotent.
+    idempotent.  The persistent "current remote row anchor" lives on the
+    binding rows themselves (``remote_anchor``), not here.
     """
 
     bot_scope: str
@@ -426,6 +447,24 @@ class QbindStore:
                         synced_at TEXT NOT NULL,
                         PRIMARY KEY (bot_scope, external_id, mapping_kind)
                     );
+
+                    CREATE TABLE IF NOT EXISTS replacement_events (
+                        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        bot_scope TEXT NOT NULL,
+                        canonical_user_id TEXT NOT NULL,
+                        old_external_user_id TEXT NOT NULL,
+                        old_binding_status TEXT NOT NULL,
+                        new_external_user_id TEXT NOT NULL,
+                        email_challenge_id TEXT,
+                        remote_action TEXT,
+                        created_at TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS ix_replacement_canonical
+                    ON replacement_events (bot_scope, canonical_user_id, event_id);
+
+                    CREATE INDEX IF NOT EXISTS ix_replacement_old
+                    ON replacement_events (bot_scope, old_external_user_id, event_id);
                     """
                 )
                 # A trusted real identity may legitimately have more than one
@@ -439,6 +478,50 @@ class QbindStore:
                     ON personal_bindings (bot_scope, canonical_user_id)
                     WHERE canonical_user_id IS NOT NULL
                       AND binding_status IN ('declared', 'unbind_pending');
+                    """
+                )
+                # 行锚列：沿用幂等建表风格（无版本化迁移框架，SPEC-7.4 例外登记）。
+                for table in ("personal_bindings", "group_bindings"):
+                    columns = {
+                        row["name"]
+                        for row in connection.execute(f"PRAGMA table_info({table})")
+                    }
+                    if "remote_anchor" not in columns:
+                        connection.execute(
+                            f"ALTER TABLE {table} ADD COLUMN remote_anchor TEXT"
+                        )
+                # 回填迁移①：gsk_sync_state 存在 = 最近一次成功 type=5 写入的
+                # real 值即当前行锚（revoked/unbind_pending/declared 一律保持 NULL）。
+                connection.execute(
+                    """
+                    UPDATE personal_bindings
+                    SET remote_anchor = canonical_user_id
+                    WHERE binding_status = 'verified'
+                      AND canonical_user_id IS NOT NULL
+                      AND remote_anchor IS NULL
+                      AND EXISTS (
+                          SELECT 1 FROM gsk_sync_state s
+                          WHERE s.bot_scope = personal_bindings.bot_scope
+                            AND s.external_id = personal_bindings.external_user_id
+                            AND s.mapping_kind = 'personal'
+                            AND s.canonical_id = personal_bindings.canonical_user_id
+                      )
+                    """
+                )
+                connection.execute(
+                    """
+                    UPDATE group_bindings
+                    SET remote_anchor = real_group_id
+                    WHERE binding_status = 'verified'
+                      AND real_group_id IS NOT NULL
+                      AND remote_anchor IS NULL
+                      AND EXISTS (
+                          SELECT 1 FROM gsk_sync_state s
+                          WHERE s.bot_scope = group_bindings.bot_scope
+                            AND s.external_id = group_bindings.virtual_group_id
+                            AND s.mapping_kind = 'group'
+                            AND s.canonical_id = group_bindings.real_group_id
+                      )
                     """
                 )
                 connection.commit()
@@ -471,6 +554,9 @@ class QbindStore:
             updated_at=row["updated_at"],
             version=int(row["version"]),
             last_error=row["last_error"],
+            remote_anchor=(
+                row["remote_anchor"] if "remote_anchor" in row.keys() else None
+            ),
         )
 
     @staticmethod
@@ -491,6 +577,9 @@ class QbindStore:
             updated_at=row["updated_at"],
             version=int(row["version"]),
             last_error=row["last_error"],
+            remote_anchor=(
+                row["remote_anchor"] if "remote_anchor" in row.keys() else None
+            ),
         )
 
     @staticmethod
@@ -655,6 +744,26 @@ class QbindStore:
                     ORDER BY external_user_id, bot_scope
                     """,
                     (PERSONAL_DECLARED, PERSONAL_VERIFIED, PERSONAL_UNBIND_PENDING),
+                ).fetchall()
+                return [self._personal_from_row(row) for row in rows]
+            finally:
+                connection.close()
+
+    def list_revoked_personal_bindings(self) -> list[PersonalBinding]:
+        """对账桶③用：撤销过但可能留下远端残骸的个人行（只读、有上限）。"""
+
+        with self._lock:
+            connection = self._connect()
+            try:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM personal_bindings
+                    WHERE binding_status = ? AND canonical_user_id IS NOT NULL
+                      AND TRIM(canonical_user_id) <> ''
+                    ORDER BY updated_at DESC
+                    LIMIT 500
+                    """,
+                    (PERSONAL_REVOKED,),
                 ).fetchall()
                 return [self._personal_from_row(row) for row in rows]
             finally:
@@ -1274,6 +1383,459 @@ class QbindStore:
             if result is None:
                 raise QbindStorageError("personal verification disappeared after write")
             return result
+
+    def set_remote_anchor(
+        self,
+        *,
+        bot_scope: object,
+        external_id: object,
+        mapping_kind: object,
+        anchor: Optional[str],
+        operation_id: Optional[str] = None,
+    ) -> None:
+        """记录一行当前的远端 type=5 行锚（写入成功后由同步层调用）。"""
+
+        scope = _normalise(bot_scope, "bot_scope")
+        external = _normalise(external_id, "external_id")
+        kind = _normalise(mapping_kind, "mapping_kind")
+        value = None if anchor is None else _normalise(anchor, "remote_anchor")
+        with self._transaction() as connection:
+            now = _now()
+            # 行锚是传输层元数据，不推进身份 version（否则别名/乐观锁前置校验会被误伤）。
+            if kind == MAPPING_GROUP:
+                cursor = connection.execute(
+                    """
+                    UPDATE group_bindings
+                    SET remote_anchor = ?, updated_at = ?
+                    WHERE bot_scope = ? AND virtual_group_id = ?
+                    """,
+                    (value, now, scope, external),
+                )
+                subject_type, subject_value = "group", external
+            elif kind == MAPPING_PERSONAL:
+                cursor = connection.execute(
+                    """
+                    UPDATE personal_bindings
+                    SET remote_anchor = ?, updated_at = ?
+                    WHERE bot_scope = ? AND external_user_id = ?
+                    """,
+                    (value, now, scope, external),
+                )
+                subject_type, subject_value = "user", external
+            else:
+                raise QbindStorageError(f"unknown mapping kind: {kind}")
+            if cursor.rowcount == 0:
+                return
+            self._audit_tx(
+                connection,
+                event_type=f"{kind}.anchor_set",
+                bot_scope=scope,
+                subject_type=subject_type,
+                subject_value=subject_value,
+                actor_user_id=external,
+                from_status=None,
+                to_status=None,
+                operation_id=operation_id,
+                details={"anchor_digest": _digest(scope, value)},
+            )
+
+    def transfer_verified_personal(
+        self,
+        *,
+        bot_scope: object,
+        new_external_user_id: object,
+        old_holders: tuple[tuple[str, str], ...],
+        canonical_user_id: object,
+        email_challenge_id: str,
+        actor_user_id: object,
+        verification_source: str,
+        operation_id: Optional[str] = None,
+        expected_version: Optional[int] = None,
+    ) -> PersonalBinding:
+        """邮箱证明后的单事务顶替：逐旧行置 revoked、写审计链、新行 declare+verify 合一。
+
+        镜像 ``apply_verified_group`` 的事务纪律；``old_holders`` 是编排层已经
+        完成远端清理后的 ``(旧外部ID, 远端去向)`` 对，远端动作在此只落表不再执行。
+        """
+
+        scope = _normalise(bot_scope, "bot_scope")
+        new_user = _normalise(new_external_user_id, "new_external_user_id")
+        canonical = _normalise(canonical_user_id, "canonical_user_id")
+        actor = _normalise(actor_user_id, "actor_user_id")
+        source = _normalise(verification_source, "verification_source")
+        try:
+            with self._transaction() as connection:
+                row = connection.execute(
+                    """
+                    SELECT * FROM personal_bindings
+                    WHERE bot_scope = ? AND external_user_id = ?
+                    """,
+                    (scope, new_user),
+                ).fetchone()
+                current = self._personal_from_row(row)
+                if expected_version is not None and (
+                    current is None or current.version != expected_version
+                ):
+                    raise BindingConflictError(
+                        "personal binding changed while takeover was pending"
+                    )
+                if (
+                    current is not None
+                    and current.binding_status == PERSONAL_VERIFIED
+                    and current.canonical_user_id == canonical
+                ):
+                    return current
+                now = _now()
+                for old_user, remote_action in old_holders:
+                    old_id = _normalise(old_user, "old_external_user_id")
+                    if old_id == new_user:
+                        continue
+                    old_row = connection.execute(
+                        """
+                        SELECT * FROM personal_bindings
+                        WHERE bot_scope = ? AND external_user_id = ?
+                        """,
+                        (scope, old_id),
+                    ).fetchone()
+                    holder = self._personal_from_row(old_row)
+                    if (
+                        holder is None
+                        or holder.binding_status
+                        not in {
+                            PERSONAL_DECLARED,
+                            PERSONAL_VERIFIED,
+                            PERSONAL_UNBIND_PENDING,
+                        }
+                        or holder.canonical_user_id != canonical
+                    ):
+                        # 占用者在裁决与执行之间改了状态：整体放弃，交给重试。
+                        raise BindingConflictError(
+                            "takeover source changed while takeover was pending"
+                        )
+                    connection.execute(
+                        """
+                        UPDATE personal_bindings
+                        SET binding_status = ?, remote_anchor = NULL,
+                            updated_at = ?, version = version + 1,
+                            last_error = NULL
+                        WHERE bot_scope = ? AND external_user_id = ?
+                        """,
+                        (PERSONAL_REVOKED, now, scope, old_id),
+                    )
+                    connection.execute(
+                        """
+                        DELETE FROM gsk_sync_state
+                        WHERE bot_scope = ? AND external_id = ?
+                          AND mapping_kind = ?
+                        """,
+                        (scope, old_id, MAPPING_PERSONAL),
+                    )
+                    connection.execute(
+                        """
+                        INSERT INTO replacement_events (
+                            bot_scope, canonical_user_id,
+                            old_external_user_id, old_binding_status,
+                            new_external_user_id, email_challenge_id,
+                            remote_action, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            scope,
+                            canonical,
+                            old_id,
+                            holder.binding_status,
+                            new_user,
+                            email_challenge_id,
+                            remote_action,
+                            now,
+                        ),
+                    )
+                    self._audit_tx(
+                        connection,
+                        event_type="personal.replaced",
+                        bot_scope=scope,
+                        subject_type="user",
+                        subject_value=old_id,
+                        actor_user_id=actor,
+                        from_status=holder.binding_status,
+                        to_status=PERSONAL_REVOKED,
+                        operation_id=operation_id,
+                        details={
+                            "canonical_digest": _digest(scope, canonical),
+                            "email_challenge_id": str(email_challenge_id),
+                            "remote_action": str(remote_action),
+                        },
+                    )
+                if current is None:
+                    connection.execute(
+                        """
+                        INSERT INTO personal_bindings (
+                            bot_scope, external_user_id, canonical_user_id,
+                            binding_status, verification_source,
+                            bound_by_user_id, verified_by, created_at,
+                            verified_at, updated_at, version, last_error,
+                            remote_anchor
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, NULL)
+                        """,
+                        (
+                            scope,
+                            new_user,
+                            canonical,
+                            PERSONAL_VERIFIED,
+                            source,
+                            actor,
+                            actor,
+                            now,
+                            now,
+                            now,
+                        ),
+                    )
+                else:
+                    connection.execute(
+                        """
+                        UPDATE personal_bindings
+                        SET canonical_user_id = ?, binding_status = ?,
+                            verification_source = ?, bound_by_user_id = ?,
+                            verified_by = ?, verified_at = ?,
+                            updated_at = ?, version = version + 1,
+                            last_error = NULL, remote_anchor = NULL
+                        WHERE bot_scope = ? AND external_user_id = ?
+                        """,
+                        (
+                            canonical,
+                            PERSONAL_VERIFIED,
+                            source,
+                            actor,
+                            actor,
+                            now,
+                            now,
+                            scope,
+                            new_user,
+                        ),
+                    )
+                self._audit_tx(
+                    connection,
+                    event_type="personal.transferred",
+                    bot_scope=scope,
+                    subject_type="user",
+                    subject_value=new_user,
+                    actor_user_id=actor,
+                    from_status=(
+                        current.binding_status if current is not None else None
+                    ),
+                    to_status=PERSONAL_VERIFIED,
+                    operation_id=operation_id,
+                    details={
+                        "canonical_digest": _digest(scope, canonical),
+                        "email_challenge_id": str(email_challenge_id),
+                        "verification_source": source,
+                        "replaced_count": len(
+                            [old for old, _ in old_holders if old != new_user]
+                        ),
+                    },
+                )
+                written = connection.execute(
+                    """
+                    SELECT * FROM personal_bindings
+                    WHERE bot_scope = ? AND external_user_id = ?
+                    """,
+                    (scope, new_user),
+                ).fetchone()
+                result = self._personal_from_row(written)
+                if result is None:
+                    raise QbindStorageError("personal takeover disappeared after write")
+                return result
+        except sqlite3.IntegrityError as error:
+            raise BindingConflictError(
+                "personal takeover conflicts with an existing identity"
+            ) from error
+
+    def revert_personal_declaration(
+        self,
+        *,
+        bot_scope: object,
+        external_user_id: object,
+        canonical_user_id: object,
+        reason_code: str,
+        operation_id: Optional[str] = None,
+    ) -> Optional[PersonalBinding]:
+        """``declare_personal`` 的逆原语：只撤销本次刚写入的 declared 行。"""
+
+        scope = _normalise(bot_scope, "bot_scope")
+        user_id = _normalise(external_user_id, "external_user_id")
+        canonical = _normalise(canonical_user_id, "canonical_user_id")
+        with self._transaction() as connection:
+            now = _now()
+            cursor = connection.execute(
+                """
+                UPDATE personal_bindings
+                SET binding_status = ?, updated_at = ?, version = version + 1,
+                    last_error = NULL
+                WHERE bot_scope = ? AND external_user_id = ?
+                  AND binding_status = ? AND canonical_user_id = ?
+                """,
+                (PERSONAL_REVOKED, now, scope, user_id, PERSONAL_DECLARED, canonical),
+            )
+            if cursor.rowcount == 0:
+                return None
+            self._audit_tx(
+                connection,
+                event_type="personal.declaration_reverted",
+                bot_scope=scope,
+                subject_type="user",
+                subject_value=user_id,
+                actor_user_id=user_id,
+                from_status=PERSONAL_DECLARED,
+                to_status=PERSONAL_REVOKED,
+                operation_id=operation_id,
+                details={
+                    "canonical_digest": _digest(scope, canonical),
+                    "reason_code": str(reason_code),
+                },
+            )
+            row = connection.execute(
+                """
+                SELECT * FROM personal_bindings
+                WHERE bot_scope = ? AND external_user_id = ?
+                """,
+                (scope, user_id),
+            ).fetchone()
+            return self._personal_from_row(row)
+
+    def mark_remote_sync_error(
+        self,
+        *,
+        bot_scope: object,
+        external_id: object,
+        mapping_kind: object,
+        reason_code: str,
+        operation_id: Optional[str] = None,
+    ) -> None:
+        """本地生效保留、远端同步失败的可重试标记（政策③）。"""
+
+        scope = _normalise(bot_scope, "bot_scope")
+        external = _normalise(external_id, "external_id")
+        kind = _normalise(mapping_kind, "mapping_kind")
+        reason = _normalise(reason_code, "reason_code")
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", reason):
+            raise QbindStorageError("reason_code must be lower snake_case")
+        with self._transaction() as connection:
+            now = _now()
+            if kind == MAPPING_GROUP:
+                connection.execute(
+                    """
+                    UPDATE group_bindings
+                    SET last_error = ?, updated_at = ?, version = version + 1
+                    WHERE bot_scope = ? AND virtual_group_id = ?
+                    """,
+                    (reason, now, scope, external),
+                )
+                subject_type = "group"
+            elif kind == MAPPING_PERSONAL:
+                connection.execute(
+                    """
+                    UPDATE personal_bindings
+                    SET last_error = ?, updated_at = ?, version = version + 1
+                    WHERE bot_scope = ? AND external_user_id = ?
+                    """,
+                    (reason, now, scope, external),
+                )
+                subject_type = "user"
+            else:
+                raise QbindStorageError(f"unknown mapping kind: {kind}")
+            self._audit_tx(
+                connection,
+                event_type=f"{kind}.sync_pending",
+                bot_scope=scope,
+                subject_type=subject_type,
+                subject_value=external,
+                actor_user_id=external,
+                from_status=None,
+                to_status=None,
+                operation_id=operation_id,
+                details={"reason_code": reason},
+            )
+
+    def record_reconcile_action(
+        self,
+        *,
+        bot_scope: object,
+        external_id: object,
+        canonical_id: object,
+        result_code: str,
+    ) -> None:
+        """对账「执行」逐行结果审计（事件名 域.动作，SPEC-8.2）。"""
+
+        scope = _normalise(bot_scope, "bot_scope")
+        external = _normalise(external_id, "external_id")
+        result = _normalise(result_code, "result_code")
+        with self._transaction() as connection:
+            self._audit_tx(
+                connection,
+                event_type="personal.reconciled",
+                bot_scope=scope,
+                subject_type="user",
+                subject_value=external,
+                actor_user_id=None,
+                from_status=None,
+                to_status=None,
+                operation_id=None,
+                details={
+                    "canonical_digest": _digest(scope, str(canonical_id)),
+                    "result_code": result,
+                },
+            )
+
+    def get_replacement_events(
+        self,
+        *,
+        bot_scope: Optional[object],
+        canonical_user_id: Optional[object] = None,
+        old_external_user_id: Optional[object] = None,
+        limit: int = 20,
+    ) -> list[ReplacementEvent]:
+        """按被顶替链读取 replacement 审计行（SU 查询入口用）。"""
+
+        clauses: list[str] = []
+        params: list[object] = []
+        if bot_scope is not None:
+            clauses.append("bot_scope = ?")
+            params.append(_normalise(bot_scope, "bot_scope"))
+        if canonical_user_id is not None:
+            clauses.append("canonical_user_id = ?")
+            params.append(_normalise(canonical_user_id, "canonical_user_id"))
+        if old_external_user_id is not None:
+            clauses.append("old_external_user_id = ?")
+            params.append(_normalise(old_external_user_id, "old_external_user_id"))
+        limit = max(1, min(int(limit), 100))
+        where = " AND ".join(clauses) if clauses else "1=1"
+        with self._lock:
+            connection = self._connect()
+            try:
+                rows = connection.execute(
+                    f"""
+                    SELECT * FROM replacement_events
+                    WHERE {where}
+                    ORDER BY event_id DESC LIMIT ?
+                    """,
+                    (*params, limit),
+                ).fetchall()
+                return [
+                    ReplacementEvent(
+                        event_id=int(row["event_id"]),
+                        bot_scope=row["bot_scope"],
+                        canonical_user_id=row["canonical_user_id"],
+                        old_external_user_id=row["old_external_user_id"],
+                        old_binding_status=row["old_binding_status"],
+                        new_external_user_id=row["new_external_user_id"],
+                        email_challenge_id=row["email_challenge_id"],
+                        remote_action=row["remote_action"],
+                        created_at=row["created_at"],
+                    )
+                    for row in rows
+                ]
+            finally:
+                connection.close()
 
     def mark_personal_unbind_pending(
         self,
@@ -3245,7 +3807,14 @@ class QbindStore:
             ).fetchone()
             return self._request_from_row(row)
 
-    def cancel_confirmation(self, request_id: object, *, result_code: str = "canceled") -> Optional[ConfirmationRequest]:
+    def cancel_confirmation(
+        self,
+        request_id: object,
+        *,
+        result_code: str = "canceled",
+        actor_user_id: Optional[object] = None,
+        operation_id: Optional[str] = None,
+    ) -> Optional[ConfirmationRequest]:
         token = _normalise(request_id, "request_id")
         with self._transaction() as connection:
             now = _now()
@@ -3261,7 +3830,34 @@ class QbindStore:
                 "SELECT * FROM confirmation_requests WHERE request_id = ?",
                 (token,),
             ).fetchone()
-            return self._request_from_row(row)
+            request = self._request_from_row(row)
+            if request is None:
+                return None
+            # 代撤审计：操作者不是请求发起人时落 group.request_superseded。
+            if (
+                actor_user_id is not None
+                and str(actor_user_id).strip()
+                and str(actor_user_id).strip() != request.actor_user_id
+            ):
+                self._audit_tx(
+                    connection,
+                    event_type="group.request_superseded",
+                    bot_scope=request.bot_scope,
+                    subject_type="request",
+                    subject_value=request.request_id,
+                    actor_user_id=str(actor_user_id).strip(),
+                    from_status=REQUEST_PENDING,
+                    to_status=REQUEST_CANCELED,
+                    operation_id=operation_id,
+                    details={
+                        "request_id": request.request_id,
+                        "original_actor_digest": _digest(
+                            request.bot_scope, request.actor_user_id
+                        ),
+                        "reason_code": "operator_supersede",
+                    },
+                )
+            return request
 
     def expire_confirmations(self) -> int:
         import time
@@ -3469,4 +4065,5 @@ __all__ = [
     "REQUEST_FAILED",
     "REQUEST_PENDING",
     "PersonalBinding",
+    "ReplacementEvent",
 ]

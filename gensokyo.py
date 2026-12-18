@@ -1,7 +1,11 @@
 """Narrow adapter for Gensokyo's public ID-map API.
 
-Type=5 writes one virtual-to-real numeric mapping. Type=11 is a read-only
-consistency lookup and never establishes ownership or a verified QBind state.
+Type=5 moves one mapping row from its current anchor to a new numeric value;
+writing 0 deletes the row (server-side since 2026-08, gated by
+QBIND_GSK_ZERO_DELETE).  Type=11 is a read-only consistency lookup and never
+establishes ownership or a verified QBind state.  Type=18 clears every mapping
+family for one identity (gated by QBIND_GSK_FORCE_UNBIND) and type=19 exports a
+weak snapshot for reconciliation.
 """
 
 from __future__ import annotations
@@ -10,6 +14,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import time
@@ -18,6 +23,9 @@ from typing import Any, Optional
 from urllib.parse import urlencode, urlsplit
 
 import httpx
+
+
+logger = logging.getLogger(__name__)
 
 
 class GensokyoMappingError(RuntimeError):
@@ -149,6 +157,15 @@ def _numeric_id(value: object, field: str) -> str:
     return text
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    """Read a boolean transport-feature switch from the environment."""
+
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _is_loopback_url(value: str) -> bool:
     try:
         host = urlsplit(value).hostname
@@ -186,6 +203,11 @@ class GensokyoMappingClient:
             self.timeout = 5.0
         if self.timeout <= 0:
             self.timeout = 5.0
+        # 服务端（现行 Rust 实现）自 2026-08 起 type=5 newRowValue=0 是完整删除；
+        # 旧 Go 版只删半边，故删除能力用开关门控，拒绝时由调用方降级为对账。
+        self.allow_zero_delete = _env_flag("QBIND_GSK_ZERO_DELETE", True)
+        # type=18 按身份整族清除，破坏面大；活体确认部署后端前默认关闭。
+        self.allow_force_unbind = _env_flag("QBIND_GSK_FORCE_UNBIND", False)
 
     async def _request_json(self, params: dict[str, str], operation: str) -> Any:
         try:
@@ -240,7 +262,8 @@ class GensokyoMappingClient:
             raise GensokyoMappingError(
                 f"Gensokyo {operation} request timed out", retryable=True
             ) from None
-        except Exception:
+        except httpx.TransportError:
+            # 只吞传输层错误；其余异常（签名不符等真 bug）必须上抛暴露。
             raise GensokyoMappingError(
                 f"unable to reach Gensokyo {operation} endpoint", retryable=True
             ) from None
@@ -281,9 +304,9 @@ class GensokyoMappingClient:
     async def _update(self, old_row_value: object, new_row_value: object) -> None:
         old_value = _numeric_id(old_row_value, "oldRowValue")
         new_value = _numeric_id(new_row_value, "newRowValue")
-        if new_value == "0":
+        if new_value == "0" and not self.allow_zero_delete:
             raise GensokyoMappingError(
-                "Gensokyo type=5 zero-value deletion is not a supported mapping",
+                "Gensokyo type=5 zero-value deletion is disabled by configuration",
                 retryable=False,
             )
         data = await self._request_json(
@@ -340,23 +363,102 @@ class GensokyoMappingClient:
 
         await self._update(virtual_group_id, real_group_id)
 
+    async def unbind_mapping(self, row_anchor: object) -> None:
+        """type=5 行迁移到 0：以“当前行锚”删除远端映射行（服务端整行清除）。"""
+
+        await self._update(row_anchor, 0)
+
+    async def force_unbind(self, virtual_or_open_id: object) -> None:
+        """type=18 按身份整族清除映射；仅在部署确认为新版服务端后启用。"""
+
+        if not self.allow_force_unbind:
+            raise GensokyoMappingError(
+                "Gensokyo type=18 force unbind is disabled by configuration",
+                retryable=False,
+            )
+        value = str(virtual_or_open_id).strip()
+        if not value:
+            raise GensokyoMappingError(
+                "Gensokyo type=18 requires a non-empty identity value",
+                retryable=False,
+            )
+        data = await self._request_json(
+            {"type": "18", "id": value},
+            "type=18",
+        )
+        if not isinstance(data, dict) or data.get("status") != "success":
+            detail = str(data.get("error") or "").strip() if isinstance(data, dict) else ""
+            raise _mapping_error(
+                "type=18",
+                detail,
+                default_message="Gensokyo type=18 returned no explicit success status",
+            )
+
+    async def fetch_snapshot(self) -> list[dict[str, object]]:
+        """type=19 全量映射快照；空库 Go 回 null、Rust 回 []，统一成 list 返回。"""
+
+        data = await self._request_json({"type": "19"}, "type=19")
+        if not isinstance(data, dict):
+            raise GensokyoMappingError(
+                "Gensokyo type=19 returned an invalid object", retryable=False
+            )
+        mappings = data.get("mappings")
+        if mappings is None:
+            return []
+        if not isinstance(mappings, list) or any(
+            not isinstance(entry, dict) for entry in mappings
+        ):
+            raise GensokyoMappingError(
+                "Gensokyo type=19 returned malformed mapping entries", retryable=False
+            )
+        count = data.get("count")
+        if isinstance(count, int) and count != len(mappings):
+            # 快照是弱一致视图：count 与实际条目不符只记警告，由对账方判断。
+            logger.warning(
+                "Gensokyo type=19 snapshot count %s disagrees with %s entries",
+                count,
+                len(mappings),
+            )
+        return mappings
+
+    async def probe_row(self, row_anchor: object) -> Optional[str]:
+        """type=11 单行探针：返回该行当前锚定的原始身份串，缺行返回 None。
+
+        返回值不做数字断言——服务端可能回 OpenID/rUIN 形态，调用方负责降级。
+        """
+
+        value = _numeric_id(row_anchor, "id")
+        try:
+            data = await self._request_json(
+                {"type": "11", "id": value, "subid": value},
+                "type=11",
+            )
+        except GensokyoMappingMissingError:
+            return None
+        if not isinstance(data, dict):
+            raise GensokyoMappingError(
+                "Gensokyo type=11 probe returned an invalid object", retryable=False
+            )
+        first = data.get("firstRealValue")
+        text = "" if first is None else str(first).strip()
+        if not text:
+            raise GensokyoMappingError(
+                "Gensokyo type=11 probe returned an empty identity value",
+                retryable=False,
+            )
+        return text
+
     async def clear_personal_mapping(self, virtual_user_id: object) -> None:
-        """Refuse unreliable type=5 zero-value deletion; require reconciliation."""
+        """清空个人 type=5 映射：先置零；服务端/开关拒绝时抛错由调用方降级对账。"""
 
         _numeric_id(virtual_user_id, "oldRowValue")
-        raise GensokyoMappingError(
-            "Gensokyo type=5 zero-value deletion is not reliable; manual reconciliation is required",
-            retryable=False,
-        )
+        await self._update(virtual_user_id, 0)
 
     async def clear_group_mapping(self, virtual_group_id: object) -> None:
-        """Refuse unreliable type=5 zero-value deletion; require reconciliation."""
+        """清空群 type=5 映射：先置零；服务端/开关拒绝时抛错由调用方降级对账。"""
 
         _numeric_id(virtual_group_id, "oldRowValue")
-        raise GensokyoMappingError(
-            "Gensokyo type=5 zero-value deletion is not reliable; manual reconciliation is required",
-            retryable=False,
-        )
+        await self._update(virtual_group_id, 0)
 
 
 __all__ = [
