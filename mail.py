@@ -212,12 +212,12 @@ def build_verification_message(
     )
     plain_text = (
         "Amia 身份认证\n\n"
-        "您好，\n\n"
+        "你好，\n\n"
         f"我们收到了一个 {purpose_label} 请求。\n\n"
         f"验证码：{code}\n"
         f"有效期：{expires_minutes} 分钟\n"
         f"发送时间：{sent_at_text}\n\n"
-        "如果这是你本人发起的操作，无需其他处理。\n\n"
+        "如果这是你本人发起的操作，不用再做其他处理。\n\n"
         "如果不是你本人发起的操作，请忽略此邮件，并检查账号安全。\n\n"
         "此致\n"
         "Amia_晓山瑞希 验证码\n\n"
@@ -282,7 +282,7 @@ def build_verification_message(
             </tr>
             <tr>
               <td style="{content_style}">
-                <p style="margin:0 0 24px;">您好，</p>
+                <p style="margin:0 0 24px;">你好，</p>
                 <p style="margin:0 0 24px;">
                   我们收到了一个 <strong>{safe_purpose}</strong> 请求。
                 </p>
@@ -307,7 +307,7 @@ def build_verification_message(
                   </tr>
                 </table>
                 <p style="margin:42px 0 24px;">
-                  如果这是你本人发起的操作，无需其他处理。
+                  如果这是你本人发起的操作，不用再做其他处理。
                 </p>
                 <p style="margin:0 0 52px;">
                   如果不是你本人发起的操作，请忽略此邮件，并检查账号安全。

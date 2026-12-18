@@ -57,8 +57,8 @@ _GROUP_REQUEST_TTL = 300.0
 
 # N-1 群版「文案=动作」回执：共锚守卫拦截时的口径。
 C_GROUP_UNBOUND_SHARED = (
-    "远端群行仍与其他生效群共享同一锚，为避免误删共有人映射本次未清理；"
-    "共有人撤销后由 Bot 管理员执行『批量重同步用户映射 对账 执行』补清"
+    "远端群行还和其他生效群共用同一个锚，为防误删共有人映射，这次没有清理；"
+    "共有人撤销后，请 Bot 管理员执行：批量重同步用户映射 对账 执行 补清"
 )
 
 
@@ -539,7 +539,7 @@ def _group_conflict_message(request: ConfirmationRequest) -> str:
     if "a verified mapping already exists" in error:
         return (
             "### ⚠️ 本群已经有已验证绑定\n\n"
-            "> 如需更换真实群号，请使用 `qgrebind <真实群号>`；"
+            "> 要换真实群号，请使用 `qgrebind <真实群号>`；"
             "不会直接覆盖现有记录。"
         )
     return (
@@ -576,7 +576,7 @@ def _request_result_message(request: ConfirmationRequest) -> str:
     if request.result_code == "revoked":
         return (
             "✅ 本地群绑定已撤销，历史记录已保留；远端映射正在清理，"
-            "如需核对，管理员可执行：批量重同步用户映射 对账"
+            "要核对的话，管理员可执行：批量重同步用户映射 对账"
         )
     if request.result_code == "failed":
         return (
@@ -1095,7 +1095,7 @@ async def qgbind_handler(
         message = (
             f"### ⚠️ 当前群已有已验证映射\n\n"
             f"> 当前虚拟群：`{group_id}`\n"
-            "> 如需纠错，请使用 `qgrebind <真实群号>`，不会直接覆盖现有记录。"
+            "> 要纠错的话请发送 `qgrebind <真实群号>`，不会直接覆盖现有记录。"
         )
         await qgbind.finish(
             _message(
@@ -1108,7 +1108,7 @@ async def qgbind_handler(
             f"### ℹ️ 当前群已有已声明绑定\n\n"
             f"> 当前虚拟群：`{group_id}`\n"
             f"> 当前真实群号：`{current.real_group_id}`\n"
-            "> 如需纠错，请使用 `qgrebind <真实群号>`，不会直接覆盖现有记录。"
+            "> 要纠错的话请发送 `qgrebind <真实群号>`，不会直接覆盖现有记录。"
         )
         await qgbind.finish(
             _message(
@@ -1245,7 +1245,7 @@ async def qgrebind_handler(
     if current.real_group_id == candidate:
         await qgrebind.finish(
             _message(
-                "### ℹ️ 无需重复换绑\n\n> 当前群已经绑定这个真实群号，无需重复提交。",
+                "### ℹ️ 不用重复换绑\n\n> 当前群已经绑定这个真实群号，不用重复提交。",
                 _group_action_buttons(include_status=True, include_unbind=True),
             )
         )
@@ -1575,7 +1575,7 @@ async def qgverify_handler(event: GroupMessageEvent, arg: Message = CommandArg()
             _message(
                 "### ℹ️ 本群已经验证通过\n\n"
                 f"> 真实群号：`{record.real_group_id}`\n"
-                "> 无需重复验证。",
+                "> 不用重复验证。",
                 _group_action_buttons(include_status=True),
             )
         )
@@ -1584,7 +1584,7 @@ async def qgverify_handler(event: GroupMessageEvent, arg: Message = CommandArg()
             _message(
                 "### ❌ 当前群绑定状态不可验证\n\n"
                 f"> 当前状态：`{_status_label(record.binding_status)}`\n"
-                "> 该指令只把已声明/待审核的映射推进为已验证。",
+                "> 这条指令只会把已声明/待审核的映射标成已验证。",
                 _group_action_buttons(include_status=True),
             )
         )
@@ -1595,7 +1595,7 @@ async def qgverify_handler(event: GroupMessageEvent, arg: Message = CommandArg()
                 "### ❌ 真实群号不一致\n\n"
                 f"> 本群已声明：`{record.real_group_id}`\n"
                 f"> 本次输入：`{requested}`\n"
-                "> 本指令不会改写真实群号；如需更换请先 `qgbind` 或 `qgrebind`。",
+                "> 这条指令不会改写真实群号；要更换就先发 `qgbind` 或 `qgrebind`。",
                 _group_action_buttons(include_status=True),
             )
         )
@@ -1880,7 +1880,7 @@ async def _qgunbind_real_preview(*, scope: str, user_id: str, real_id: str) -> N
     )
     if not is_bot_superuser(user_id):
         # C-16 前置说明：预览只读开放，执行步需 Bot 管理员。
-        lines.append("> 本预览仅展示占用；确认撤销的执行需要 Bot 管理员。")
+        lines.append("> 这个预览只展示占用情况；确认撤销的执行需要 Bot 管理员。")
     await qgunbind.finish(
         _message(
             "\n".join(lines),
@@ -2003,8 +2003,8 @@ async def _qgunbind_real_execute(*, scope: str, user_id: str, real_id: str) -> N
                 else ""
             )
             + (
-                f"> {shared_count} 条远端群行仍被其他生效群共享同锚，"
-                "为避免误删共有人映射本次未清理；共有人撤销后由 Bot 管理员"
+                f"> {shared_count} 条远端群行还和其他生效群共用同一个锚，"
+                "为防误删共有人映射，这次没有清理；共有人撤销后，请 Bot 管理员"
                 "执行：批量重同步用户映射 对账 执行 补清。\n"
                 if shared_count
                 else ""
@@ -2200,13 +2200,13 @@ async def qgunbind_handler(event: GroupMessageEvent, arg: Message = CommandArg()
     if remote_outcome == rebind.RELEASE_CLEANED:
         remote_line = "远端映射已清除；成员个人身份未受影响。\n"
     elif remote_outcome == "none":
-        remote_line = "该群绑定未留有远端映射记录，无需清理；成员个人身份未受影响。\n"
+        remote_line = "这条群绑定没有留下远端映射记录，不用清理；成员个人身份未受影响。\n"
     elif remote_outcome == "shared":
         # N-1 群版回执：共锚不清零，给出真实可行的收敛路径（非「分锚」空话）。
         remote_line = C_GROUP_UNBOUND_SHARED + "\n"
     elif remote_outcome == rebind.RELEASE_DISABLED:
         remote_line = (
-            "远端映射未清理（置零清理开关未启用，服务端版本确认后再开）。\n"
+            "远端映射暂未清理（远端清理开关还没开，确认服务端版本后才启用）。\n"
         )
     else:
         remote_line = (
@@ -2217,7 +2217,7 @@ async def qgunbind_handler(event: GroupMessageEvent, arg: Message = CommandArg()
         _message(
             f"✅ 本地群绑定已撤销（版本 {revoked.version}），历史记录已保留。\n"
             + remote_line
-            + "如需核对远端映射，管理员可执行：批量重同步用户映射 对账"
+            + "要核对远端映射的话，管理员可执行：批量重同步用户映射 对账"
             + (f"\n{_request_result_message(completed)}" if completed else ""),
             _group_action_buttons(include_status=True, include_bind=True),
         )

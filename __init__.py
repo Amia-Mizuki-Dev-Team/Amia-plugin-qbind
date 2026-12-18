@@ -878,7 +878,7 @@ def _group_block_prompt(
             "group_revoked",
             "### 🔒 本群绑定已撤销\n\n"
             "> 本群绑定已撤销，群业务指令不会执行。\n"
-            "> 如需恢复，请由群主/管理员重新发送 `qgbind <真实群号>`。\n"
+            "> 要恢复的话，请由群主/管理员重新发送 `qgbind <真实群号>`。\n"
             "> 可用 `qgstatus` 查看当前群绑定状态。",
             _group_status_buttons(include_bind=True),
         )
@@ -915,14 +915,14 @@ def _personal_block_prompt(
             "### 🔒 个人绑定仍是声明状态\n\n"
             "> 当前部署为本地声明模式，个人声明不会放行群业务指令。\n"
             "> 需要启用 QQ 邮箱认证，或由管理员完成可信审核后，才能放行。\n"
-            "> 如需重新确认，可发送 `qbind <你的QQ号>`；持续不可用请联系管理员。",
+            "> 要重新确认的话，可发送 `qbind <你的QQ号>`；持续不可用请联系管理员。",
             _personal_action_buttons(user_id, include_unbind=False),
         )
     if status == PERSONAL_UNBIND_PENDING:
         return (
             "personal_unbind_pending",
             "### ⏳ 个人绑定正在解绑\n\n"
-            "> 解绑处理完成前业务指令不会执行；如需重新绑定请稍后再试。",
+            "> 解绑处理完成前业务指令不会执行；要重新绑定请稍后再试。",
             _personal_action_buttons(user_id, include_unbind=False),
         )
     if status is None or status == PERSONAL_REVOKED:
@@ -1172,7 +1172,7 @@ def _request_message(request: ConfirmationRequest) -> str:
         )
     if request.result_code == "unbound":
         # C-01 改口径（文案=动作）：重放旧请求时不声称「正在清理」。
-        return "✅ 本地已撤销；远端映射请跑『批量重同步用户映射 对账』清理"
+        return "✅ 本地已撤销；远端映射请 Bot 管理员执行：批量重同步用户映射 对账 清理"
     if request.result_code == "operator_canceled":
         # C-19：被代撤者再次触达同一请求时的被动感知。
         return (
@@ -1207,18 +1207,18 @@ _PERSONAL_MAPPING_WRITE_LOCK = asyncio.Lock()
 # 「文案=动作」，未实际调用远端的分支不得写「正在清理」（影响面评审 #3）。
 C_UNBOUND_CLEAN = (
     "✅ 本地解绑已完成，远端映射已清除；"
-    "如需核对，管理员可执行：批量重同步用户映射 对账"
+    "要核对的话，管理员可执行：批量重同步用户映射 对账"
 )
 C_UNBOUND_NO_REMOTE = (
-    "✅ 本地解绑已完成（该绑定未留有远端映射记录，无需清理），历史审计已保留。"
+    "✅ 本地解绑已完成（该绑定未留有远端映射记录，不用清理），历史审计已保留。"
 )
 C_UNBOUND_DEFERRED = (
     "✅ 本地解绑已完成；远端映射暂未清理（远端清理开关还没开，确认服务端版本后才启用）。"
     "管理员可执行：批量重同步用户映射 对账 核对。"
 )
 C_UNBOUND_SHARED = (
-    "✅ 本地解绑已完成；远端映射仍与其他生效身份共享同一锚，为避免误删共有人映射"
-    "本次未清理。请 Bot 管理员执行：批量重同步用户映射 对账 核对。"
+    "✅ 本地解绑已完成；远端映射还和其他生效身份共用同一个锚，为防误删共有人映射"
+    "这次没有清理。请 Bot 管理员执行：批量重同步用户映射 对账 核对。"
 )
 C_UNBOUND_RESIDUAL = (
     "⚠️ 本地已解绑，但远端映射暂未清除（远端服务拒绝了本次清理）。"
@@ -1778,7 +1778,7 @@ async def bind_handler(
                         # C-04：重发码卡片口径。
                         "### 📩 新验证码已发到绑定 QQ 的邮箱\n\n"
                         f"> 收件邮箱：`{_masked_for_display(masked)}`\n"
-                        "> 收到后发 `qbindcode <6位验证码>` 即可；10 分钟内有效。",
+                        "> 收到后发 `qbindcode <6位验证码>` 就行；10 分钟内有效。",
                         _personal_email_code_buttons(user_id),
                     )
                 )
@@ -1798,7 +1798,7 @@ async def bind_handler(
                     _reply(
                         "### ⏳ 个人绑定正在解绑\n\n"
                         "> 解绑流程完成前不会创建新的绑定请求。\n"
-                        "> 如需重新绑定，请稍后重试或联系管理员。",
+                        "> 要重新绑定的话，请稍后重试或联系管理员。",
                         _personal_action_buttons(user_id),
                     )
                 )
@@ -1806,7 +1806,7 @@ async def bind_handler(
                 _reply(
                     "### ⏳ 当前已有待审核声明\n\n"
                     "> 当前 Bot 下已有一条待验证的个人声明。\n"
-                    "> 完成可信审核前不会自动合并档案；如需撤销请使用 `qunbind`。",
+                    "> 完成可信审核前不会自动合并档案；要撤销就发 `qunbind`。",
                     _personal_action_buttons(user_id),
                 )
             )
@@ -1865,7 +1865,7 @@ async def bind_handler(
                     _reply(
                         "### 📩 验证码已发到绑定 QQ 的邮箱\n\n"
                         f"> 收件邮箱：`{_masked_for_display(masked)}`\n"
-                        "> 收到后发 `qbindcode <6位验证码>` 即可生效；10 分钟内有效。"
+                        "> 收到后发 `qbindcode <6位验证码>` 就能生效；10 分钟内有效。"
                         + _takeover_notice_line(scope, user_id),
                         _personal_email_code_buttons(user_id),
                     )
@@ -2233,7 +2233,7 @@ async def handle_personal_mapping_resync(
         await matcher.finish(
             f"预览：待同步 {len(unique_pairs)} 条个人映射，重复跳过 {skipped} 条。"
             "确认后发送：批量重同步用户映射 执行。群组映射不受影响。"
-            "如需核对远端残留，发送：批量重同步用户映射 对账。"
+            "要核对远端残留的话，发送：批量重同步用户映射 对账。"
         )
 
     # Re-read immediately before the first write so preview-time state is never reused.
@@ -2289,7 +2289,7 @@ async def handle_personal_mapping_resync(
     await matcher.finish(
         f"批量重同步完成：成功 {succeeded} 条，失败 {failed} 条，"
         f"重复跳过 {skipped} 条，台账已记跳过 {ledger_skipped} 条"
-        "（本条表示台账已对得上、未再探远端；需核实远端真实态请跑『对账』比对快照）。"
+        "（表示台账对得上、这次没有再探远端；想看远端真实情况，用『对账』比对快照）。"
         + ("失败项未自动重试，请管理员评估后再决定。" if failed else "")
     )
 
@@ -2328,7 +2328,7 @@ async def _handle_reconciliation(matcher: Matcher, *, execute: bool) -> None:
             lines.append(
                 "残留样例：" + "；".join(item["label"] for item in residual[:3])
             )
-        lines.append("如需补清残留：批量重同步用户映射 对账 执行。")
+        lines.append("要补清残留就发送：批量重同步用户映射 对账 执行。")
         await matcher.finish("\n".join(lines))
     cleared = refused = shared_skipped = 0
     async with _PERSONAL_MAPPING_WRITE_LOCK:
@@ -2361,10 +2361,10 @@ async def _handle_reconciliation(matcher: Matcher, *, execute: bool) -> None:
         # N-3：不给「分锚/先跑对账」这种守卫下必然空转的指引。
         summary += (
             f"，共锚跳过 {shared_skipped} 条（仍有生效共有人；"
-            "共有人撤销后重跑本命令）"
+            "共有人撤销后再执行一次本命令）"
         )
     if refused:
-        summary += "；未清含置零开关未开/服务端拒绝，见审计 personal.reconciled"
+        summary += "；未清的包括远端清理开关未开、服务端拒绝，详见审计 personal.reconciled"
     await matcher.finish(summary + "；结果已写入审计日志。")
 
 
@@ -2945,7 +2945,7 @@ async def qbindverify_handler(event: MessageEvent, arg: Message = CommandArg()):
                 "### ℹ️ 该个人绑定已经是已验证状态\n\n"
                 f"> 外部账号：`{external_id}`\n"
                 f"> 绑定 QQ：`{canonical_id}`\n"
-                "> 无需重复验证。",
+                "> 不用重复验证。",
                 _personal_action_buttons(external_id, include_unbind=False),
             )
         )
@@ -3038,7 +3038,7 @@ async def qbindverify_handler(event: MessageEvent, arg: Message = CommandArg()):
         f"> 外部账号：`{verified.external_user_id}`\n"
         f"> 绑定 QQ：`{verified.canonical_user_id}`\n"
         f"> 操作人：`{operator}`\n"
-        "> 仅把已声明的个人绑定升为已验证；未改动绑定的 QQ 号，也不等同于本人邮箱认证。"
+        "> 只会把已声明的个人绑定标成已验证；不改动绑定的 QQ 号，也不等同于本人邮箱认证。"
     )
     for note in notes:
         body += f"\n> ⚠️ {note}"

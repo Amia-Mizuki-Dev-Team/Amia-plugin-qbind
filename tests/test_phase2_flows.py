@@ -328,7 +328,7 @@ class TestTwoStepAndFallbacks(TakeoverFlowBase):
 
         result = run(qbind._execute_personal_unbind(FakeEvent("user-a"), request))
 
-        self.assertIn("仍与其他生效身份共享", result)
+        self.assertIn("还和其他生效身份共用同一个锚", result)
         self.assertEqual(self.mapping.clear_calls, [])
         self.assertEqual(
             store.get_personal("bot-a", "user-a").binding_status,
@@ -377,7 +377,7 @@ class TestTwoStepAndFallbacks(TakeoverFlowBase):
             )
         )
 
-        self.assertIn("仍与其他生效群共享", message)
+        self.assertIn("还和其他生效群共用同一个锚", message)
         self.assertEqual(self.mapping.group_clear_calls, [])
         self.assertEqual(
             store.get_group("bot-a", "group-a1").binding_status,

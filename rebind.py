@@ -429,8 +429,8 @@ def build_reconcile_report(
             buckets["shared_anchor"].append(
                 f"{label}锚 …{anchor[-4:]} 被 {len(owners)} 条生效行共享："
                 + "、".join(owners[:4])
-                + "（服务端单行模型既成事实：保持守卫勿尝试分锚；"
-                "确认共有人应撤销后由其本人走顶替/解绑，或对账执行拍在共有人撤销后补清）"
+                + "（服务端单行模型的既成事实：保持守卫，先不要尝试分锚；"
+                "和共有人确认后由其本人走顶替/解绑，或等共有人撤销后再执行『批量重同步用户映射 对账 执行』补清）"
             )
     for record in store.list_active_personal_bindings():
         if record.binding_status != PERSONAL_VERIFIED or not record.canonical_user_id:
