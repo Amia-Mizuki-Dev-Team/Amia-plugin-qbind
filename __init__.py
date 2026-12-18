@@ -2334,8 +2334,9 @@ async def _handle_reconciliation(matcher: Matcher, *, execute: bool) -> None:
     async with _PERSONAL_MAPPING_WRITE_LOCK:
         # m-6：对账执行的置零与顶替/解绑链同一把写锁，杜绝清理中被人接管。
         for item in residual:
-            if item.get("shared"):
-                # M-3：锚仍被生效行共享，执行拍跳过而不是误删。
+            # N-5-1：shared 旗标是锁前算的，await 序列里可能已有新主绑回同锚——
+            # 锁内逐条重跑守卫，第 2+ 条按窗口内最新状态复查。
+            if rebind.anchor_shared(get_store(), anchor=item["anchor"]):
                 shared_skipped += 1
                 continue
             outcome = await rebind.release_remote(
@@ -2364,7 +2365,7 @@ async def _handle_reconciliation(matcher: Matcher, *, execute: bool) -> None:
             "共有人撤销后再执行一次本命令）"
         )
     if refused:
-        summary += "；未清的包括远端清理开关未开、服务端拒绝，详见审计 personal.reconciled"
+        summary += "；未清的包括远端清理开关未开、服务端拒绝，详见审计 personal/group .reconciled"
     await matcher.finish(summary + "；结果已写入审计日志。")
 
 

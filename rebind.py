@@ -483,16 +483,21 @@ def build_reconcile_report(
         entry = by_real.get(revoked_canonical)
         if entry is None:
             continue
+        # M-3：执行拍清残留前过共享锚守卫——重新绑回场景 shared=True，
+        # 预览 label 与执行行为同口径（N-5 label 修正）。
+        shared = anchor_shared(store, anchor=revoked_canonical)
         buckets["residual"].append(
             {
                 "anchor": revoked_canonical,
                 "bot_scope": revoked_scope,
                 "external_user_id": revoked_external,
                 "kind": MAPPING_PERSONAL,
-                # M-3：执行拍清残留前过共享锚守卫——同一 QQ 被他人重新绑回时
-                # shared=True，执行拍跳过而不是误删现主映射。
-                "shared": anchor_shared(store, anchor=revoked_canonical),
-                "label": f"本地已撤销（虚拟 {revoked_external}）→ 远端行仍在：可清理",
+                "shared": shared,
+                "label": (
+                    f"本地已撤销（虚拟 {revoked_external}）→ 远端行仍在：跳过（共锚）"
+                    if shared
+                    else f"本地已撤销（虚拟 {revoked_external}）→ 远端行仍在：可清理"
+                ),
             }
         )
     # 群侧收敛通道（N-1）：撤销群行的 real 仍在快照 → 群残留；共锚守卫同上。
@@ -504,14 +509,19 @@ def build_reconcile_report(
     for revoked_real, revoked_virtual, revoked_scope in sorted(revoked_groups):
         if revoked_real not in by_real:
             continue
+        shared = anchor_shared(store, anchor=revoked_real)
         buckets["residual"].append(
             {
                 "anchor": revoked_real,
                 "bot_scope": revoked_scope,
                 "external_user_id": revoked_virtual,
                 "kind": MAPPING_GROUP,
-                "shared": anchor_shared(store, anchor=revoked_real),
-                "label": f"群已撤销（虚拟群 {revoked_virtual}）→ 远端群行仍在：可清理",
+                "shared": shared,
+                "label": (
+                    f"群已撤销（虚拟群 {revoked_virtual}）→ 远端群行仍在：跳过（共锚）"
+                    if shared
+                    else f"群已撤销（虚拟群 {revoked_virtual}）→ 远端群行仍在：可清理"
+                ),
             }
         )
     return {

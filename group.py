@@ -575,8 +575,9 @@ def _request_result_message(request: ConfirmationRequest) -> str:
         return _group_conflict_message(request)
     if request.result_code == "revoked":
         return (
-            "✅ 本地群绑定已撤销，历史记录已保留；远端映射正在清理，"
-            "要核对的话，管理员可执行：批量重同步用户映射 对账"
+            "✅ 本地群绑定已撤销，历史记录已保留；"
+            "远端映射未清理，请 Bot 管理员执行『批量重同步用户映射 对账』"
+            "比对后补清"
         )
     if request.result_code == "failed":
         return (
@@ -1934,6 +1935,9 @@ async def _qgunbind_real_execute(*, scope: str, user_id: str, real_id: str) -> N
     skipped_count = 0
     residual_count = 0
     shared_count = 0
+    # N-5-2：exclude 只累积实际撤销成功的 (scope, virtual)——锁外读的 rows 里
+    # 被跳过（状态已变/已 revoked）的行仍属活跃共有人，不得进 exclude。
+    revoked_pairs: list[tuple[str, str]] = []
     from . import _PERSONAL_MAPPING_WRITE_LOCK
 
     try:
@@ -1959,6 +1963,7 @@ async def _qgunbind_real_execute(*, scope: str, user_id: str, real_id: str) -> N
                     )
                     continue
                 revoked_count += 1
+                revoked_pairs.append((scope, row.virtual_group_id))
                 logger.info(
                     "qgunbind by real group revoked binding real=%s virtual=%s version=%s",
                     real_id,
@@ -1971,7 +1976,7 @@ async def _qgunbind_real_execute(*, scope: str, user_id: str, real_id: str) -> N
                 if rebind.anchor_shared(
                     _store(),
                     anchor=row.remote_anchor,
-                    exclude=[(scope, r.virtual_group_id) for r in rows],
+                    exclude=list(revoked_pairs),
                 ):
                     shared_count += 1
                     continue
