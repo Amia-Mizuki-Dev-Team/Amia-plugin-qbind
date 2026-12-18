@@ -339,6 +339,51 @@ class TestTwoStepAndFallbacks(TakeoverFlowBase):
             qbind.storage.PERSONAL_VERIFIED,
         )
 
+    def test_group_unbind_shared_anchor_is_deferred_not_cleared(self):
+        # N-1：另一 Bot 的生效群行共享同锚时，本群解绑不得置零远端群行。
+        store = qbind.get_store()
+        for scope, virtual in (("bot-a", "group-a1"), ("bot-b", "group-b1")):
+            store.apply_verified_group(
+                bot_scope=scope,
+                virtual_group_id=virtual,
+                real_group_id="9876543",
+                group_name=None,
+                bound_by_user_id="admin-1",
+                verified_by="admin-1",
+                verification_source="test",
+            )
+            store.set_remote_anchor(
+                bot_scope=scope,
+                external_id=virtual,
+                mapping_kind="group",
+                anchor="9876543",
+            )
+        record = store.get_group("bot-a", "group-a1")
+        request = store.create_confirmation(
+            request_kind="group_unbind",
+            bot_scope="bot-a",
+            actor_user_id="admin-1",
+            external_group_id="group-a1",
+            expected_version=record.version,
+            ttl_seconds=60,
+        )
+
+        message = run(
+            capture_handler(
+                group.qgunbind,
+                group.qgunbind_handler,
+                FakeEvent("admin-1", group_id="group-a1", role="owner"),
+                PlainArg(request.request_id),
+            )
+        )
+
+        self.assertIn("仍与其他生效群共享", message)
+        self.assertEqual(self.mapping.group_clear_calls, [])
+        self.assertEqual(
+            store.get_group("bot-a", "group-a1").binding_status,
+            qbind.storage.GROUP_REVOKED,
+        )
+
     def test_lazy_probe_backfills_anchor(self):
         from test_acceptance_matrix import FakeMapping as AcceptanceFakeMapping
 
@@ -482,6 +527,87 @@ class TestReconcileDoubleStep(TakeoverFlowBase):
         report = self._invoke("对账")
         self.assertIn("共锚半态 1 组", report)
 
+    def test_reconcile_group_residual_clears_and_skips_shared(self):
+        # N-1 群侧收敛：撤销群行的远端残骸进残留桶；无共有人→执行拍补清，
+        # 有其他生效群共享同锚→执行拍跳过计数。
+        store = qbind.get_store()
+        store.apply_verified_group(
+            bot_scope="bot-a",
+            virtual_group_id="group-gone",
+            real_group_id="9876543",
+            group_name=None,
+            bound_by_user_id="admin-1",
+            verified_by="admin-1",
+            verification_source="test",
+        )
+        store.set_remote_anchor(
+            bot_scope="bot-a",
+            external_id="group-gone",
+            mapping_kind="group",
+            anchor="9876543",
+        )
+        store.revoke_group(
+            bot_scope="bot-a",
+            virtual_group_id="group-gone",
+            actor_user_id="admin-1",
+        )
+        mapping = self._snapshot_mapping()
+        mapping.snapshot = [
+            {"real_id": "9876543", "virtual_id": "row-old", "username": ""}
+        ]
+        qbind.set_mapping_client(mapping)
+
+        preview = self._invoke("对账")
+        self.assertIn("远端残留 1 条", preview)
+        self.assertIn("群已撤销（虚拟群 group-gone）", preview)
+        executed = self._invoke("对账 执行")
+        self.assertIn("补清 1 条", executed)
+        self.assertEqual(mapping.group_clear_calls, ["9876543"])
+
+        # 现在另一个 Bot 的生效群行共享同锚——新产生的残留必须被跳过不清。
+        store.apply_verified_group(
+            bot_scope="bot-b",
+            virtual_group_id="group-live",
+            real_group_id="7654321",
+            group_name=None,
+            bound_by_user_id="admin-1",
+            verified_by="admin-1",
+            verification_source="test",
+        )
+        store.set_remote_anchor(
+            bot_scope="bot-b",
+            external_id="group-live",
+            mapping_kind="group",
+            anchor="7654321",
+        )
+        store.apply_verified_group(
+            bot_scope="bot-c",
+            virtual_group_id="group-dead",
+            real_group_id="7654321",
+            group_name=None,
+            bound_by_user_id="admin-1",
+            verified_by="admin-1",
+            verification_source="test",
+            allow_replace=True,
+        )
+        store.set_remote_anchor(
+            bot_scope="bot-c",
+            external_id="group-dead",
+            mapping_kind="group",
+            anchor="7654321",
+        )
+        store.revoke_group(
+            bot_scope="bot-c",
+            virtual_group_id="group-dead",
+            actor_user_id="admin-1",
+        )
+        mapping.snapshot = [
+            {"real_id": "7654321", "virtual_id": "row-live", "username": ""},
+        ]
+        executed = self._invoke("对账 执行")
+        self.assertIn("共锚跳过 1 条", executed)
+        self.assertEqual(mapping.group_clear_calls, ["9876543"])
+
     def test_reconcile_degrades_without_snapshot(self):
         qbind.set_mapping_client(self.mapping)  # 无 fetch_snapshot 的旧 fake
 
@@ -569,6 +695,8 @@ class TestGroupCancelMatrix(GroupFlowBase):
 class TestRebindPureHelpers(unittest.TestCase):
     def test_release_remote_three_states(self):
         class OkClient:
+            allow_zero_delete = True
+
             def __init__(self):
                 self.calls = []
 
@@ -580,6 +708,8 @@ class TestRebindPureHelpers(unittest.TestCase):
         self.assertEqual(client.calls, ["1234567"])
 
         class MissingClient:
+            allow_zero_delete = True
+
             async def unbind_mapping(self, anchor):
                 raise GensokyoMappingMissingError("不存在:1", virtual_id="1")
 
@@ -589,6 +719,8 @@ class TestRebindPureHelpers(unittest.TestCase):
         )
 
         class RefusedClient:
+            allow_zero_delete = True
+
             async def unbind_mapping(self, anchor):
                 raise GensokyoMappingError("bad request", retryable=False)
 
@@ -598,6 +730,8 @@ class TestRebindPureHelpers(unittest.TestCase):
         )
 
         class UnknownClient:
+            allow_zero_delete = True
+
             async def unbind_mapping(self, anchor):
                 raise GensokyoMappingError("timeout", retryable=True)
 

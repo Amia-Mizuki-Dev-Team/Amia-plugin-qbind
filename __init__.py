@@ -2289,7 +2289,7 @@ async def handle_personal_mapping_resync(
     await matcher.finish(
         f"批量重同步完成：成功 {succeeded} 条，失败 {failed} 条，"
         f"重复跳过 {skipped} 条，台账已记跳过 {ledger_skipped} 条"
-        "（台账对得上的就不再碰远端；要强制重写，先跑『对账』）。"
+        "（本条表示台账已对得上、未再探远端；需核实远端真实态请跑『对账』比对快照）。"
         + ("失败项未自动重试，请管理员评估后再决定。" if failed else "")
     )
 
@@ -2338,7 +2338,11 @@ async def _handle_reconciliation(matcher: Matcher, *, execute: bool) -> None:
                 # M-3：锚仍被生效行共享，执行拍跳过而不是误删。
                 shared_skipped += 1
                 continue
-            outcome = await rebind.release_remote(client, anchor=item["anchor"])
+            outcome = await rebind.release_remote(
+                client,
+                anchor=item["anchor"],
+                kind=item.get("kind", MAPPING_PERSONAL),
+            )
             result_code = "cleared" if outcome == rebind.RELEASE_CLEANED else outcome
             cleared += 1 if outcome == rebind.RELEASE_CLEANED else 0
             refused += 0 if outcome == rebind.RELEASE_CLEANED else 1
@@ -2348,12 +2352,17 @@ async def _handle_reconciliation(matcher: Matcher, *, execute: bool) -> None:
                     external_id=str(item.get("external_user_id") or item["anchor"]),
                     canonical_id=str(item["anchor"]),
                     result_code=result_code,
+                    mapping_kind=item.get("kind", MAPPING_PERSONAL),
                 )
             except QbindStorageError:
                 logger.warning("reason_code=reconcile_audit_failed")
     summary = f"对账执行完成：补清 {cleared} 条，未清 {refused} 条"
     if shared_skipped:
-        summary += f"，共锚跳过 {shared_skipped} 条（先分锚再清）"
+        # N-3：不给「分锚/先跑对账」这种守卫下必然空转的指引。
+        summary += (
+            f"，共锚跳过 {shared_skipped} 条（仍有生效共有人；"
+            "共有人撤销后重跑本命令）"
+        )
     if refused:
         summary += "；未清含置零开关未开/服务端拒绝，见审计 personal.reconciled"
     await matcher.finish(summary + "；结果已写入审计日志。")
@@ -3160,7 +3169,7 @@ async def _execute_personal_unbind(
                 if state is not None and state.canonical_id == current.canonical_user_id:
                     anchor = state.canonical_id
             shared = anchor is not None and rebind.anchor_shared(
-                store, anchor=anchor, exclude_external_ids=(user_id,)
+                store, anchor=anchor, exclude=[(scope, user_id)]
             )
             if anchor is None:
                 # 从未同步过远端：没有可清理的映射（E：文案=动作，不说空话）。

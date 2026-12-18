@@ -86,6 +86,9 @@ class FakeMapping:
         self.clear_calls: list[str] = []
         self.group_set_calls: list[tuple[str, str]] = []
         self.group_clear_calls: list[str] = []
+        # N-4：真客户端生产默认 False；fake 显式声明才允许走置零断言。
+        self.allow_zero_delete = True
+        self.allow_force_unbind = False
 
     async def set_personal_mapping(self, virtual_user_id: object, real_qq: object):
         self.set_calls.append((str(virtual_user_id), str(real_qq)))

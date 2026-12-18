@@ -9,13 +9,10 @@ from __future__ import annotations
 import os
 
 
-def env_flag(name: str, default: bool) -> bool:
-    """布尔环境旗标单点实现（m-1：gensokyo/mail 不再各自复制）。"""
-
-    return _flag(name, default)
-
-
 def _flag(name: str, default: bool) -> bool:
+    """布尔环境旗标单点（m-1/N-2：gensokyo 经本模块包装使用；
+    mail.py 的 `_env_bool` 为 HEAD 存量实现，本轮未收敛、不谎称已收敛）。"""
+
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
@@ -99,7 +96,6 @@ def gsk_force_unbind() -> bool:
 
 __all__ = [
     "batch_resync_eligibility",
-    "env_flag",
     "gsk_force_unbind",
     "gsk_zero_delete",
     "group_cancel_delegation",

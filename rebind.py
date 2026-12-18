@@ -1,10 +1,11 @@
 """顶替/远端清理/对账编排层（设计 §2.1：命令层→编排层→存储网关/适配层）。
 
 CQS：``plan_takeover`` 是纯查询（无副作用，返回 TakeoverPlan DTO）；
-``execute_takeover`` 是命令序列，显式声明每步补偿。锁契约（m-6）：
-``execute_takeover``/``release_remote`` 的调用方（finalize 接管链、qunbind
-解绑链、对账执行拍）都持 ``_PERSONAL_MAPPING_WRITE_LOCK``（__init__.py），
-远端 await 与本地落库在同一锁窗口内，杜绝接管/解绑互相插队；
+``execute_takeover`` 是命令序列，显式声明每步补偿。锁契约（m-6/N-1 尾）：
+``release_remote``/``anchor_shared`` 守卫下的全部置零调用点——finalize 顶替链、
+个人 qunbind 链、对账「执行」拍、群 qgunbind 两条链（group.py token 流与
+按真实群号批量流）——都在 ``_PERSONAL_MAPPING_WRITE_LOCK``（GSK 写互斥锁）
+窗口内执行，远端 await 期间无接管/解绑插队；
 ``plan_takeover``/``build_reconcile_report`` 为纯读，无此约束。
 """
 
@@ -139,7 +140,8 @@ async def release_remote(
 
     if anchor is None:
         return RELEASE_REFUSED
-    if not getattr(client, "allow_zero_delete", True):
+    # N-4：缺省与生产默认一致（False）——未显式声明开关的替身不得默认放行置零。
+    if not getattr(client, "allow_zero_delete", False):
         logger.warning("reason_code=remote_release_disabled kind=%s", kind)
         return RELEASE_DISABLED
     method_name = (
@@ -165,23 +167,30 @@ def anchor_shared(
     store: QbindStore,
     *,
     anchor: Optional[str],
-    exclude_external_ids: Sequence[str] = (),
+    exclude: Sequence[tuple[str, str]] = (),
 ) -> bool:
-    """M-3：该锚是否仍被其他 active 个人行共享。
+    """M-3/N-1：该锚是否仍被其他生效行共享（个人与群表一起扫）。
 
     历史上 ExistsError 同值回显可被吸收，多个身份行可能共享同一远端锚；
-    单方置零会静默清掉共有人映射（type=5 无 Bot scope，跨 scope 也算），
-    所以置零/清理前必须守卫。type=5 无 Bot 命名空间 → 扫描覆盖全部 scope。
+    单方置零会静默清掉共有人映射（type=5 无 Bot scope，跨 scope 也算）。
+    type=5 全局表个人/群共用一个 real 命名空间，故两张生效行表都要扫；
+    exclude 按 (bot_scope, external_id) 精确配对，避免不同 Bot 下同名
+    virtual 被误当成同一行。
     """
 
     if not anchor:
         return False
     target = str(anchor)
-    excluded = {str(value) for value in exclude_external_ids}
+    excluded = {(str(scope), str(external)) for scope, external in exclude}
     for record in store.list_locally_resolvable_personal_bindings():
-        if record.external_user_id in excluded:
+        if (record.bot_scope, record.external_user_id) in excluded:
             continue
-        if record.remote_anchor == target or record.canonical_user_id == target:
+        if record.remote_anchor == target or (record.canonical_user_id or "") == target:
+            return True
+    for record in store.list_locally_resolvable_group_bindings():
+        if (record.bot_scope, record.virtual_group_id) in excluded:
+            continue
+        if record.remote_anchor == target or (record.real_group_id or "") == target:
             return True
     return False
 
@@ -289,7 +298,7 @@ async def execute_takeover(
         if anchor_shared(
             store,
             anchor=anchor,
-            exclude_external_ids=(*taker_ids, new_external_user_id),
+            exclude=tuple(((bot_scope, tid) for tid in (*taker_ids, new_external_user_id))),
         ):
             # M-3：锚被本轮之外的其他生效行共享——置零会静默清除共有人映射。
             actions.append((taker.external_user_id, "deferred:shared_anchor"))
@@ -401,18 +410,27 @@ def build_reconcile_report(
         "shared_anchor": [],
     }
     consistent = 0
-    anchor_owners: dict[str, list[str]] = {}
+    # 共锚半态（个人+群，N-1）：同一锚对应多条生效行。GSK 单行模型下这是
+    # 同值回显吸收后的既成事实——修复口径是「人工确认+顶替收敛」，不是分锚。
+    anchor_owners: dict[tuple[str, str], list[str]] = {}
     for record in store.list_locally_resolvable_personal_bindings():
         if not record.canonical_user_id:
             continue
-        key = record.remote_anchor or record.canonical_user_id
+        key = (MAPPING_PERSONAL, record.remote_anchor or record.canonical_user_id)
         anchor_owners.setdefault(key, []).append(record.external_user_id)
-    for anchor, owners in anchor_owners.items():
+    for record in store.list_locally_resolvable_group_bindings():
+        if not record.real_group_id:
+            continue
+        key = (MAPPING_GROUP, record.remote_anchor or record.real_group_id)
+        anchor_owners.setdefault(key, []).append(record.virtual_group_id)
+    for (owner_kind, anchor), owners in anchor_owners.items():
         if len(owners) > 1:
+            label = "群行" if owner_kind == MAPPING_GROUP else "个人行"
             buckets["shared_anchor"].append(
-                f"锚 …{anchor[-4:]} 被 {len(owners)} 条生效行共享："
+                f"{label}锚 …{anchor[-4:]} 被 {len(owners)} 条生效行共享："
                 + "、".join(owners[:4])
-                + "（置零清理会伤及共有人；先经『批量重同步用户映射』各行重写分锚）"
+                + "（服务端单行模型既成事实：保持守卫勿尝试分锚；"
+                "确认共有人应撤销后由其本人走顶替/解绑，或对账执行拍在共有人撤销后补清）"
             )
     for record in store.list_active_personal_bindings():
         if record.binding_status != PERSONAL_VERIFIED or not record.canonical_user_id:
@@ -456,11 +474,6 @@ def build_reconcile_report(
                 f"虚拟群 {record.virtual_group_id} → 群 …{record.real_group_id[-4:]}：快照查无"
             )
     # 残留：本地已 revoked 的行，其 canonical 在快照中仍有远端行（顶替/解绑残骸）。
-    active_canon = {
-        record.canonical_user_id
-        for record in store.list_active_personal_bindings()
-        if record.canonical_user_id
-    }
     revoked_targets = {
         (record.canonical_user_id, record.external_user_id, record.bot_scope)
         for record in store.list_revoked_personal_bindings()
@@ -470,17 +483,35 @@ def build_reconcile_report(
         entry = by_real.get(revoked_canonical)
         if entry is None:
             continue
-        if revoked_canonical in active_canon:
-            # 同一 QQ 又有了生效绑定（如重新绑回），不算残留。
-            continue
         buckets["residual"].append(
             {
                 "anchor": revoked_canonical,
                 "bot_scope": revoked_scope,
                 "external_user_id": revoked_external,
-                # M-3：执行拍清残留前也要过共享锚守卫，防止误删共有人映射。
+                "kind": MAPPING_PERSONAL,
+                # M-3：执行拍清残留前过共享锚守卫——同一 QQ 被他人重新绑回时
+                # shared=True，执行拍跳过而不是误删现主映射。
                 "shared": anchor_shared(store, anchor=revoked_canonical),
                 "label": f"本地已撤销（虚拟 {revoked_external}）→ 远端行仍在：可清理",
+            }
+        )
+    # 群侧收敛通道（N-1）：撤销群行的 real 仍在快照 → 群残留；共锚守卫同上。
+    revoked_groups = {
+        (record.real_group_id, record.virtual_group_id, record.bot_scope)
+        for record in store.list_revoked_group_bindings()
+        if record.real_group_id
+    }
+    for revoked_real, revoked_virtual, revoked_scope in sorted(revoked_groups):
+        if revoked_real not in by_real:
+            continue
+        buckets["residual"].append(
+            {
+                "anchor": revoked_real,
+                "bot_scope": revoked_scope,
+                "external_user_id": revoked_virtual,
+                "kind": MAPPING_GROUP,
+                "shared": anchor_shared(store, anchor=revoked_real),
+                "label": f"群已撤销（虚拟群 {revoked_virtual}）→ 远端群行仍在：可清理",
             }
         )
     return {

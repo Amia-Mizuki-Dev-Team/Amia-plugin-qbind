@@ -55,6 +55,12 @@ _GROUP_ID_RE = re.compile(r"^[1-9]\d{4,11}$")
 _REQUEST_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 _GROUP_REQUEST_TTL = 300.0
 
+# N-1 群版「文案=动作」回执：共锚守卫拦截时的口径。
+C_GROUP_UNBOUND_SHARED = (
+    "远端群行仍与其他生效群共享同一锚，为避免误删共有人映射本次未清理；"
+    "共有人撤销后由 Bot 管理员执行『批量重同步用户映射 对账 执行』补清"
+)
+
 
 @dataclass(frozen=True)
 class GroupIdentityResolution:
@@ -1927,34 +1933,48 @@ async def _qgunbind_real_execute(*, scope: str, user_id: str, real_id: str) -> N
     revoked_count = 0
     skipped_count = 0
     residual_count = 0
+    shared_count = 0
+    from . import _PERSONAL_MAPPING_WRITE_LOCK
+
     try:
-        for row in rows:
-            try:
-                revoked = _store().revoke_group(
-                    bot_scope=scope,
-                    virtual_group_id=row.virtual_group_id,
-                    actor_user_id=user_id,
-                    expected_version=row.version,
-                )
-            except (BindingConflictError, QbindStorageError):
-                # A row that changed between the read and the write (or that is
-                # already revoked) is not an operator error; leave it and say so.
-                skipped_count += 1
+        # m-6 收尾：群侧「本地撤销+远端清理」与个人链共用同一把 GSK 写锁，
+        # release_remote 的全部调用点（finalize/解绑/对账/群解绑）持锁一致。
+        async with _PERSONAL_MAPPING_WRITE_LOCK:
+            for row in rows:
+                try:
+                    revoked = _store().revoke_group(
+                        bot_scope=scope,
+                        virtual_group_id=row.virtual_group_id,
+                        actor_user_id=user_id,
+                        expected_version=row.version,
+                    )
+                except (BindingConflictError, QbindStorageError):
+                    # A row that changed between the read and the write (or that is
+                    # already revoked) is not an operator error; leave it and say so.
+                    skipped_count += 1
+                    logger.info(
+                        "qgunbind by real group skipped a changed binding real=%s virtual=%s",
+                        real_id,
+                        row.virtual_group_id,
+                    )
+                    continue
+                revoked_count += 1
                 logger.info(
-                    "qgunbind by real group skipped a changed binding real=%s virtual=%s",
+                    "qgunbind by real group revoked binding real=%s virtual=%s version=%s",
                     real_id,
                     row.virtual_group_id,
+                    revoked.version,
                 )
-                continue
-            revoked_count += 1
-            logger.info(
-                "qgunbind by real group revoked binding real=%s virtual=%s version=%s",
-                real_id,
-                row.virtual_group_id,
-                revoked.version,
-            )
-            if row.remote_anchor:
-                # 撤销链带远端清理；失败不谎报，计入残留。
+                if not row.remote_anchor:
+                    continue
+                # N-1：共锚守卫——其他未参与本次撤销的生效群行仍持同锚时不清零。
+                if rebind.anchor_shared(
+                    _store(),
+                    anchor=row.remote_anchor,
+                    exclude=[(scope, r.virtual_group_id) for r in rows],
+                ):
+                    shared_count += 1
+                    continue
                 outcome = await rebind.release_remote(
                     get_group_mapping_client(),
                     anchor=row.remote_anchor,
@@ -1980,6 +2000,13 @@ async def _qgunbind_real_execute(*, scope: str, user_id: str, real_id: str) -> N
                 f"> {residual_count} 条远端映射未能即时清除（不影响新绑定）；"
                 "请转给 Bot 管理员处理。\n"
                 if residual_count
+                else ""
+            )
+            + (
+                f"> {shared_count} 条远端群行仍被其他生效群共享同锚，"
+                "为避免误删共有人映射本次未清理；共有人撤销后由 Bot 管理员"
+                "执行：批量重同步用户映射 对账 执行 补清。\n"
+                if shared_count
                 else ""
             )
             + "群绑定历史已保留。",
@@ -2151,25 +2178,45 @@ async def qgunbind_handler(event: GroupMessageEvent, arg: Message = CommandArg()
         )
     # 撤销后投影自然失效：成员关系读取始终 join 生效绑定行（storage 读侧过滤），
     # 不再经插件内 observer 推送（零调用 seam 已删除）。
-    remote_residue = False
-    if current.remote_anchor:
-        # 撤销链带远端清理（type=5 置零）；拒绝/未知不谎报。
-        outcome = await rebind.release_remote(
-            get_group_mapping_client(),
-            anchor=current.remote_anchor,
-            kind=MAPPING_GROUP,
-        )
-        remote_residue = outcome != rebind.RELEASE_CLEANED
+    from . import _PERSONAL_MAPPING_WRITE_LOCK
+
+    remote_outcome = "none"
+    async with _PERSONAL_MAPPING_WRITE_LOCK:
+        # m-6 收尾/N-1：群侧解绑与个人链共用 GSK 写锁；置零前过共锚守卫。
+        if current.remote_anchor:
+            if rebind.anchor_shared(
+                _store(),
+                anchor=current.remote_anchor,
+                exclude=[(scope, group_id)],
+            ):
+                remote_outcome = "shared"
+            else:
+                remote_outcome = await rebind.release_remote(
+                    get_group_mapping_client(),
+                    anchor=current.remote_anchor,
+                    kind=MAPPING_GROUP,
+                )
     completed = _store().complete_confirmation(request.request_id, result_code="revoked")
+    if remote_outcome == rebind.RELEASE_CLEANED:
+        remote_line = "远端映射已清除；成员个人身份未受影响。\n"
+    elif remote_outcome == "none":
+        remote_line = "该群绑定未留有远端映射记录，无需清理；成员个人身份未受影响。\n"
+    elif remote_outcome == "shared":
+        # N-1 群版回执：共锚不清零，给出真实可行的收敛路径（非「分锚」空话）。
+        remote_line = C_GROUP_UNBOUND_SHARED + "\n"
+    elif remote_outcome == rebind.RELEASE_DISABLED:
+        remote_line = (
+            "远端映射未清理（置零清理开关未启用，服务端版本确认后再开）。\n"
+        )
+    else:
+        remote_line = (
+            "远端映射暂未清除（远端服务拒绝了本次清理，不影响新绑定）；"
+            "请转给 Bot 管理员处理。\n"
+        )
     await qgunbind.finish(
         _message(
             f"✅ 本地群绑定已撤销（版本 {revoked.version}），历史记录已保留。\n"
-            + (
-                "远端映射暂未清除（不影响新绑定）；"
-                "请转给 Bot 管理员处理。\n"
-                if remote_residue
-                else "成员个人身份未受影响。\n"
-            )
+            + remote_line
             + "如需核对远端映射，管理员可执行：批量重同步用户映射 对账"
             + (f"\n{_request_result_message(completed)}" if completed else ""),
             _group_action_buttons(include_status=True, include_bind=True),

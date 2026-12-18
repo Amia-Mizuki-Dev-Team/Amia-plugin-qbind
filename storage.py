@@ -1767,18 +1767,22 @@ class QbindStore:
         external_id: object,
         canonical_id: object,
         result_code: str,
+        mapping_kind: str = MAPPING_PERSONAL,
     ) -> None:
-        """对账「执行」逐行结果审计（事件名 域.动作，SPEC-8.2）。"""
+        """对账「执行」逐行结果审计（事件名 域.动作，SPEC-8.2；群行同轨）。"""
 
         scope = _normalise(bot_scope, "bot_scope")
         external = _normalise(external_id, "external_id")
         result = _normalise(result_code, "result_code")
+        kind = _normalise(mapping_kind, "mapping_kind")
+        if kind not in {MAPPING_PERSONAL, MAPPING_GROUP}:
+            raise QbindStorageError(f"unknown mapping kind: {kind}")
         with self._transaction() as connection:
             self._audit_tx(
                 connection,
-                event_type="personal.reconciled",
+                event_type=f"{kind}.reconciled",
                 bot_scope=scope,
-                subject_type="user",
+                subject_type="group" if kind == MAPPING_GROUP else "user",
                 subject_value=external,
                 actor_user_id=None,
                 from_status=None,
@@ -2021,6 +2025,26 @@ class QbindStore:
             if result is None:
                 raise QbindStorageError("personal unbind disappeared after write")
             return result
+
+    def list_revoked_group_bindings(self) -> list[GroupBinding]:
+        """对账群侧用：撤销过但可能留下远端残骸的群行（只读、有上限）。"""
+
+        with self._lock:
+            connection = self._connect()
+            try:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM group_bindings
+                    WHERE binding_status = ? AND real_group_id IS NOT NULL
+                      AND TRIM(real_group_id) <> ''
+                    ORDER BY updated_at DESC
+                    LIMIT 500
+                    """,
+                    (GROUP_REVOKED,),
+                ).fetchall()
+                return [self._group_from_row(row) for row in rows]
+            finally:
+                connection.close()
 
     def get_group(self, bot_scope: object, virtual_group_id: object) -> Optional[GroupBinding]:
         scope = _normalise(bot_scope, "bot_scope")

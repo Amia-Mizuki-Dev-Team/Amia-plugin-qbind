@@ -2,6 +2,18 @@
 
 All notable changes to QBind are documented here.
 
+## [2026-12-19 N-1 微修轮]
+
+### Fixed
+- N-1 群侧共锚守卫：`anchor_shared` 同时扫个人与群生效行表（type=5 全局表两域共用 real 命名空间），exclude 按 (bot_scope, external_id) 精确配对；`qgunbind` 本群流与按真实群号批量流的远端置零全部接入守卫——共锚时不清零并回「仍与其他生效群共享」回执，批量流单列共锚计数。群侧「本地撤销+远端清理」并入 `_PERSONAL_MAPPING_WRITE_LOCK`，锁契约注释与全部 release_remote 调用点对齐。
+- N-1 对账群行收敛：报告新增群残留桶（撤销群行的 real 仍在 type=19 快照 → 可清理/共锚标记），「对账 执行」按 kind 分派清理（群行走 clear_group_mapping）并对共锚残留跳过计数；审计事件 `group.reconciled` 与个人侧同轨。
+- N-3 指引去空转：共锚桶与执行拍不再建议「先分锚/先跑对账」（GSK 单行模型下必然空转）——改为「保持守卫，共有人撤销后重跑对账 执行」；批量重同步「台账已记跳过」口径改「未再探远端，需核实跑对账」。
+- N-2 死导出清理：删除 `config.env_flag`（零调用方）；`_flag` 注释说实话（mail.py `_env_bool` 为 HEAD 存量，未收敛）。
+- N-4 fake 对齐生产：`release_remote` 的 `allow_zero_delete` 缺省由 True 改 False（未声明的替身默认不放行置零），测试 fake 显式声明 True。
+
+### Added
+- 回归用例：群共锚解绑拦截（`test_group_unbind_shared_anchor_is_deferred_not_cleared`）、对账群残留+共锚跳过（`test_reconcile_group_residual_clears_and_skips_shared`）。
+
 ## [2026-12-19]
 
 ### Added
