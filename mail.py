@@ -115,7 +115,9 @@ class SMTPConfig:
                 float(_setting("QBIND_EMAIL_RESEND_COOLDOWN", "60") or "60"),
             ),
             required=_env_bool("QBIND_EMAIL_REQUIRED", False),
-            code_secret=_setting("QBIND_EMAIL_CODE_SECRET", "") or password,
+            # SMTP 密码不再兼任验证码 HMAC 密钥：自动顶替放大伪造验证码的影响面，
+            # 签名密钥必须独立配置（QBIND_EMAIL_CODE_SECRET），缺失时拒发码。
+            code_secret=_setting("QBIND_EMAIL_CODE_SECRET", "") or "",
         )
 
     @property
@@ -132,6 +134,8 @@ class SMTPConfig:
             missing.append("QBIND_SMTP_PASSWORD")
         if not self.from_address:
             missing.append("QBIND_SMTP_FROM")
+        if not self.code_secret:
+            missing.append("QBIND_EMAIL_CODE_SECRET")
         return missing
 
 
@@ -175,7 +179,10 @@ def create_code() -> str:
 
 
 def code_digest(challenge_id: str, code: str, secret: str) -> str:
-    key = (secret or "qbind-local-development-key").encode("utf-8")
+    if not secret:
+        # 拒发/拒验而非回退到硬编码开发密钥。
+        raise MailConfigurationError("邮箱验证码服务未正确配置：缺少验证码签名密钥")
+    key = secret.encode("utf-8")
     message = f"{challenge_id}\x00{code}".encode("utf-8")
     return hmac.new(key, message, hashlib.sha256).hexdigest()
 
@@ -423,7 +430,7 @@ class QbindEmailService:
         return self.config.required
 
     def ensure_configured(self) -> None:
-        if not self.config.configured:
+        if not self.config.configured or not self.config.code_secret:
             missing = ", ".join(self.config.missing_fields()) or "SMTP 配置"
             raise MailConfigurationError(f"QQ 邮箱认证尚未配置：{missing}")
 
