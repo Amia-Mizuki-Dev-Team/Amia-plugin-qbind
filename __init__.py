@@ -1093,7 +1093,7 @@ async def access_guard_handler(
 
 def _validate_qq(value: str) -> Optional[str]:
     if not re.fullmatch(r"[1-9]\d{4,10}", value):
-        return "QQ 号格式不正确！请输入 5-11 位非零开头数字。"
+        return "QQ 号格式不正确，请输入 5-11 位非零开头的数字，例如 `qbind 12345678`。"
     return None
 
 
@@ -1765,11 +1765,14 @@ async def bind_handler(
                         candidate_id=candidate,
                         qq_number=candidate,
                     )
-                except (MailConfigurationError, MailDeliveryError) as error:
+                except (MailConfigurationError, MailDeliveryError):
+                    # C-12：配置键名/投递细节只进日志，不透出用户面。
                     logger.exception("personal QQ email verification code delivery failed")
                     await bind.finish(
                         _reply(
-                            f"### ❌ 邮箱验证码发送失败\n\n> {error}",
+                            "### ❌ 验证码邮件发送失败\n\n"
+                            "> 邮件服务未就绪（配置或投递失败），"
+                            "本次没有改动任何数据。已通知 Bot 管理员。",
                             _personal_action_buttons(user_id),
                         )
                     )
@@ -1952,11 +1955,14 @@ async def confirm_handler(
         request = _personal_request(
             kind="personal_bind", scope=scope, user_id=user_id, token=token
         )
-    except PermissionError as error:
+    except PermissionError:
+        # 归属判定的英文异常串只进日志；用户面直陈+下一步。
         logger.exception("confirm_bind request ownership check failed")
         await confirm.finish(
             _reply(
-                f"### ❌ 确认失败\n\n> {error}",
+                "### ❌ 确认失败\n\n"
+                "> 这个确认请求不是你在当前 Bot 下发起的，不能替你确认。"
+                "请重新发送 `qbind <QQ号>`，或使用自己收到的确认按钮。",
                 _personal_action_buttons(user_id, include_unbind=False),
             )
         )
@@ -2979,11 +2985,15 @@ async def qbindverify_handler(event: MessageEvent, arg: Message = CommandArg()):
                 _personal_action_buttons(external_id, include_unbind=False),
             )
         )
-    except QbindStorageError as error:
+    except QbindStorageError:
+        # 存储异常串只进日志；用户面给下一步动作。
         logger.exception("superuser personal verification could not be saved")
         await qbindverify.finish(
             _reply(
-                f"### ❌ 个人绑定验证失败\n\n> {error}",
+                "### ❌ 个人绑定验证失败\n\n"
+                "> 这条绑定记录当前无法推进验证，未改动任何记录。"
+                "请核对 `qbindverify` 参数指向的记录状态后重试；"
+                "持续失败请让 Bot 管理员查看运行日志。",
                 _personal_action_buttons(external_id, include_unbind=False),
             )
         )
@@ -3063,11 +3073,13 @@ async def cancel_handler(event: MessageEvent, arg: Message = CommandArg()):
         request = _personal_request(
             kind="personal_bind", scope=scope, user_id=user_id, token=token
         )
-    except PermissionError as error:
+    except PermissionError:
         logger.exception("cancel_bind request ownership check failed")
         await cancel_cmd.finish(
             _reply(
-                f"### ❌ 取消失败\n\n> {error}",
+                "### ❌ 取消失败\n\n"
+                "> 这个请求不是你在当前 Bot 下发起的，不能替你取消。"
+                "可重新发送 `qbind` 或 `qunbind` 查看当前状态。",
                 _personal_action_buttons(user_id, include_unbind=False),
             )
         )
@@ -3270,10 +3282,15 @@ async def unbind_handler(
         request = _personal_request(
             kind="personal_unbind", scope=scope, user_id=user_id, token=token
         )
-    except PermissionError as error:
+    except PermissionError:
         logger.exception("unbind request ownership check failed")
         await unbind.finish(
-            _reply(f"### ❌ 解绑失败\n\n> {error}", _personal_action_buttons(user_id))
+            _reply(
+                "### ❌ 解绑失败\n\n"
+                "> 这个解绑请求不是你在当前 Bot 下发起的，不能替你执行。"
+                "请重新发送 `qunbind`。",
+                _personal_action_buttons(user_id),
+            )
         )
     if request is None:
         await unbind.finish(

@@ -383,7 +383,9 @@ class TestSuperuserVerify(SuperuserVerifyBase):
             message = self.invoke(self.operator_event())
 
         self.assertIn("群绑定验证失败", message)
-        self.assertIn("disk full", message)
+        # 卫生批：存储异常串不再直吐用户面，只进日志。
+        self.assertNotIn("disk full", message)
+        self.assertIn("qgstatus", message)
         self.assertNotIn("群绑定已验证", message)
         record = self.store().get_group(SCOPE, VIRTUAL)
         self.assertEqual(record.binding_status, "declared")

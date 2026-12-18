@@ -275,7 +275,7 @@ _has_group_operator_access = is_group_operator
 
 def _validate_real_group_id(value: str) -> Optional[str]:
     if not _GROUP_ID_RE.fullmatch(value):
-        return "真实群号格式不正确，请输入 5-12 位非零开头数字。"
+        return "真实群号格式不正确，请输入 5-12 位非零开头的数字，例如 `qgbind 12345678`。"
     return None
 
 
@@ -1335,11 +1335,14 @@ async def qgconfirm_handler(
                 group_id=group_id,
                 token=None,
             )
-    except PermissionError as error:
+    except PermissionError:
+        # 用户面直陈+下一步；归属判定细节只进日志与请求记录。
         logger.exception("qgconfirm request ownership check failed")
         await qgconfirm.finish(
             _message(
-                f"### ❌ 确认失败\n\n> {error}",
+                "### ❌ 确认失败\n\n"
+                "> 这个请求不是你在本群发起的，不能替你确认。"
+                "可先用 `qgstatus` 查看本群绑定状态，或由发起人自己确认。",
                 _group_action_buttons(include_status=True),
             )
         )
@@ -1352,11 +1355,14 @@ async def qgconfirm_handler(
         )
     try:
         message = await _confirm_group_bind(event, bot, request)
-    except PermissionError as error:
+    except PermissionError:
+        # 两类前置（管理角色/个人邮箱认证）合并为直陈+下一步；细节进日志。
         logger.exception("group binding confirmation failed")
         await qgconfirm.finish(
             _message(
-                f"### ❌ 确认失败\n\n> {error}",
+                "### ❌ 确认失败\n\n"
+                "> 你的个人 QQ 邮箱认证未完成，或你已不是本群管理角色。"
+                "先完成 `qbind` 邮箱认证，或由群主/群管理员继续确认。",
                 _group_action_buttons(include_status=True),
             )
         )
@@ -1481,11 +1487,13 @@ async def qgcode_handler(
             operation_id=challenge.challenge_id,
             expected_version=challenge.expected_version,
         )
-    except (BindingConflictError, QbindStorageError) as error:
+    except (BindingConflictError, QbindStorageError):
         logger.exception("group QQ email verification could not finalize mapping")
         await qgcode.finish(
             _message(
-                f"### ❌ 群邮箱已验证，但本地群绑定保存失败\n\n> {error}",
+                "### ❌ 群邮箱已验证，但本群记录保存失败\n\n"
+                "> 群绑定没有生效，本次未改动现有记录。"
+                "请重新发起 `qgbind <真实群号>`；连续失败请把本条转给 Bot 管理员。",
                 _group_action_buttons(include_status=True, include_bind=True),
             )
         )
@@ -1618,11 +1626,14 @@ async def qgverify_handler(event: GroupMessageEvent, arg: Message = CommandArg()
                 _group_action_buttons(include_status=True),
             )
         )
-    except QbindStorageError as error:
+    except QbindStorageError:
+        # 存储异常串（英文/内部路径）只进日志；用户面给下一步动作。
         logger.exception("superuser group verification could not be saved")
         await qgverify.finish(
             _message(
-                f"### ❌ 群绑定验证失败\n\n> {error}",
+                "### ❌ 群绑定验证失败\n\n"
+                "> 当前群绑定记录无法推进，未改动任何记录。"
+                "请先用 `qgstatus` 查看本群状态，再决定是否重试。",
                 _group_action_buttons(include_status=True),
             )
         )
@@ -1987,12 +1998,13 @@ async def _qgunbind_real_execute(*, scope: str, user_id: str, real_id: str) -> N
                 )
                 if outcome != rebind.RELEASE_CLEANED:
                     residual_count += 1
-    except Exception as error:  # noqa: BLE001 - surfaced to the operator below
+    except Exception:  # noqa: BLE001 - 统一收口，细节只进日志
         logger.exception("qgunbind failed to revoke bindings by real group id")
-        reason = " ".join(str(error).split())[:120] or type(error).__name__
         await qgunbind.finish(
             _message(
-                "### ❌ 撤销失败\n\n" f"> {reason}",
+                "### ❌ 撤销失败\n\n"
+                "> 群绑定记录没有被改动。请稍后重发 `qgunbind confirm <真实群号>`；"
+                "持续失败请让 Bot 管理员查看运行日志。",
                 _group_action_buttons(include_status=True),
             )
         )

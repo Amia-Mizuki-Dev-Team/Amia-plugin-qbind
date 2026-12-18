@@ -1078,7 +1078,7 @@ class TestPersonalAcceptance(AcceptanceBase):
                 PlainArg(request.request_id),
             )
         )
-        self.assertIn("does not belong", message)
+        self.assertIn("不是你在当前 Bot 下发起的", message)
         self.assertEqual(self.mapping.set_calls, [])
         self.assertEqual(
             qbind.get_store().get_confirmation(request.request_id).status,
@@ -1632,7 +1632,7 @@ class TestGroupAcceptance(AcceptanceBase):
                     PlainArg(request.request_id),
                 )
             )
-            self.assertIn("does not belong", message)
+            self.assertIn("不是你在本群发起的", message)
         self.assertEqual(
             qbind.get_store().get_confirmation(request.request_id).status,
             qbind.storage.REQUEST_PENDING,
