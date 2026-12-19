@@ -2,6 +2,16 @@
 
 All notable changes to QBind are documented here.
 
+## [2026-12-19 #83+#81 合并批]
+
+### Changed
+- 邮箱验证模式改为自动派生（#83 用户裁决）：`QBIND_EMAIL_REQUIRED` 未显式设置时，SMTP host/user/password + 验证码签名密钥四件配齐 → 自动启用邮箱验证；缺任一件 → 自动回退直通。显式 true/false 优先（true+缺配置=发码明确报错，绝不静默直通）。
+- 未启用邮箱时 `confirm_bind` 直接升 `verified` 并同步远端（`verification_source=qbind:direct-pass`），回执「已绑定并生效」+下一步；任何环节不索要 `qbindcode`、不因缺 code_secret 报错；远端同步失败按政策③保留本地生效并标 sync_pending。旧「declared+再发 qbindcode」死路语义移除（历史 declared 行仍可由 `qbindverify`/`confirm` 补齐路径处理）。
+
+### Added
+- 远端同步类回执附对账柄尾注（#81）：绑定直通生效 / 两拍邮箱认证成功 / 接管完成 / bind 重同步 / qgconfirm verified_synced / qgcode 成功汇总，统一带「对账柄：scope …XXXX，绑定目标 …XXXX」掩码行，双库双 scope 分歧肉眼可辨。
+- 回归矩阵 `tests/test_email_autofallback.py`：配置有/无 × 直通/挑战 × env 显式覆盖六用例（含 env=true 缺配置报错不直通、用户面不露 SMTP 键名、对账柄格式）。
+
 ## [2026-12-19 收尾批]
 
 - 对账执行拍共锚复查改为锁内逐条重跑 `anchor_shared`（N-5-1：锁前旗标在 await

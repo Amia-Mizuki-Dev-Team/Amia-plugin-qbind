@@ -2,7 +2,7 @@
 
 QBind 是 Amia 插件生态唯一的个人/群组身份绑定边界。它负责保存外部 Bot 身份与 canonical 身份之间的绑定状态，并向其他插件提供解析接口；它不负责 Economy、Profile、Send 或其他业务资产。
 
-当前本地实现已完成 QBind V2 的 M0/M1 基础安全边界：个人和群绑定都使用 SQLite 状态存储和审计日志，确认请求绑定 Bot `self_id`、外部身份和有效期。生产配置已接入本地 QQ 邮箱认证：个人绑定验证码只发送到用户提交的 `<QQ号>@qq.com`，群绑定验证码只发送到发起绑定的群主/群管理员本人已完成个人认证的 QQ 邮箱；邮箱验证通过后个人绑定自动生效并同步远端映射，群映射同样要邮箱认证后才进入 `verified`。不会把远端映射接口（type=5）的“请求成功”误当作 QQ/群号归属验证。真实 SMTP、后端和生产实机验收仍不能由本地单元测试代替。
+当前本地实现已完成 QBind V2 的 M0/M1 基础安全边界：个人和群绑定都使用 SQLite 状态存储和审计日志，确认请求绑定 Bot `self_id`、外部身份和有效期。生产配置已接入本地 QQ 邮箱认证，邮箱模式按配置自动派生（无需手动开关）：`QBIND_SMTP_HOST/USER/PASSWORD` 与 `QBIND_EMAIL_CODE_SECRET` 四件配齐即自动启用邮箱验证——个人绑定验证码只发到用户提交的 `<QQ号>@qq.com`，群绑定验证码只发到发起绑定的群主/群管理员本人已完成个人认证的 QQ 邮箱；没配齐则自动回退为「confirm_bind 直通生效」，任何环节不索要验证码、不因缺密钥报错。`QBIND_EMAIL_REQUIRED=true/false` 可显式强制开/关（显式 true 而配置不齐时发码明确报错，不会静默回退）。两次验证码都通过后，个人和群才会进入 `verified` 并放行普通业务。不会把远端映射接口（type=5）的“请求成功”误当作 QQ/群号归属验证。真实 SMTP、后端和生产实机验收仍不能由本地单元测试代替。
 
 ## 规范遵循
 
@@ -18,7 +18,7 @@ QBind 是 Amia 插件生态唯一的个人/群组身份绑定边界。它负责�
 ## 重要信任边界
 
 - Gensokyo `getid?type=5` 是「行迁移」写入：`oldRowValue` 必须是该行当前的远端锚点（本插件持久化在 `remote_anchor` 列），`newRowValue` 是新的 canonical QQ；首次绑定后虚拟 ID 锚已被消费，后续一律「当前锚→新值」。HTTP 成功只说明后端接受了映射更新，不证明用户拥有该 QQ 号。个人确认、同 QQ 重同步与顶替接管会调用此接口；Bot 管理员可用 `批量重同步用户映射` 对当前生效的 `verified` 个人记录批量重同步，`对账`/`对账 执行` 双拍核对并补清远端残留。
-- 因此未启用邮箱模式时，个人确认后的记录状态仍是 `declared`，兼容后台可通过 `get_real_qq(user_id, self_id)` 使用该声明值；启用 `QBIND_EMAIL_REQUIRED=true` 后，`qbindcode` 会把声明提升为 `verified`，普通业务门禁也只接受 `verified`。`QbindIdentityResolver` 只把已验证个人身份作为 `canonical_user_id` 返回；跨群共享等高信任功能仍应要求 `verified`。
+- 邮箱模式自动派生：SMTP 四件配齐即启用邮箱验证；未启用时 `confirm_bind` 直通为 `verified`（`verification_source=qbind:direct-pass`）并同步远端，兼容后台通过 `get_real_qq(user_id, self_id)` / `get_verified_qq(user_id, self_id)` 使用绑定值。历史遗留的 `declared` 行仍可由 `qbindverify` 提升；`QbindIdentityResolver` 只把已验证个人身份作为 `canonical_user_id` 返回；跨群共享等高信任功能仍应要求 `verified`。
 - `newRowValue=0` 的整行删除仅在 `QBIND_GSK_ZERO_DELETE=true` 时发出——默认**关**（审查修复轮 M-3：生产 GSK 版本未活体确认，老版本会把 0 当合法值留孤儿行，且历史上多条身份行可能共享同一锚，单方置零会静默清掉共有人映射）。开启前除了单行置零实机验证，还需人工核对「多个虚拟群绑同一真实群号」的共锚场景。关闭期间解绑/顶替的远端残留由「批量重同步用户映射 对账」收敛；共享同一锚的个人行与群行都会被对账「共锚半态」桶列出并跳过自动清理。
 - 群内确认只能证明申请人能在当前虚拟群中发消息，不能单独证明手填真实群号属于当前虚拟群。启用邮箱模式时，`qgconfirm` 先把候选真实群号放入 `pending_verification`，再把验证码发到发起人本人已完成个人认证的 `<QQ号>@qq.com`；只有 `qgcode` 成功后才写入 `verified`，群业务不会在邮箱认证前放行。未启用邮箱模式时，普通 `qgconfirm` 仍兼容本地 `declared` 流程。
 - QQ 邮箱验证码精确验证挑战中保存的 candidate QQ：先将原事件键的个人记录置为 verified，再预检候选事件键。type=5 明确返回 status=success 只表示后端接受映射更新，不证明 QQ 所有权。在当前部署假设（候选键等于映射后事件键）成立时，才会在同一 self_id 下原子创建 candidate 事件键到该 canonical 的 verified 别名；这不是适配器保证：适配器不提供映射 readback 或事件身份保证。原记录不会被替换。
@@ -32,7 +32,7 @@ QBind 是 Amia 插件生态唯一的个人/群组身份绑定边界。它负责�
 
 个人身份：
 
-- `qbind <QQ号>`：邮箱模式且该 QQ 无占用时直接发送验证码（两拍完成绑定）；QQ 已被其他会话身份占用时改为创建接管确认请求；legacy 声明模式下仍创建确认请求。
+- `qbind <QQ号>`：邮箱模式启用时（自动派生或显式 true）且该 QQ 无占用则直接发送验证码（两拍完成绑定）；QQ 已被其他会话身份占用时改为创建接管确认请求；邮箱模式未启用时创建确认请求，`confirm_bind` 后直接绑定生效。
 - `qbindcode <6位验证码>`：提交发到该 QQ 邮箱的验证码；通过后进入 `verified` 并同步远端映射。旧绑定者若被邮箱证明顶替，其原行自动置 `revoked`，顶替链写入 `replacement_events` 审计；被顶替者下次走 qbind 流程会收到转移告知。
 - `confirm_bind <请求令牌>`：确认本人请求；仅在占用接管确认或 legacy 声明模式下需要，按钮会自动携带令牌。
 - `qbindverify <QQ号或虚拟账号ID>`：仅 Bot 管理员（SUPERUSER）；把某条已声明的个人绑定升为 `verified`（`verification_source=qbind:superuser`）。参数先按会话账号（`external_user_id`）精确查找，未命中再按绑定的 canonical QQ 查询：恰好命中一条时验证该条（回执同时显示「外部账号」与「绑定 QQ」），命中多条时拒绝并列出候选虚拟账号，请改用虚拟账号 ID 重发。它只提升状态，不改动绑定的 QQ 号，也不等同于本人邮箱认证；已撤销或解绑中的记录会被拒绝。
@@ -63,7 +63,7 @@ QBind 是 Amia 插件生态唯一的个人/群组身份绑定边界。它负责�
 4. QGroupBind 保存候选真实群号和群名为 `pending_verification`，验证码只发到发起人本人已认证的 `<QQ号>@qq.com`。
 5. 发起人发送 `qgcode <6位验证码>`，群映射进入 `verified`；之后普通群业务才会放行，并可显示“你的档案已分享至 `<群名>`”。
 
-未启用邮箱认证时，流程退化为 `qbind -> confirm_bind` 和 `qgbind -> qgconfirm` 的本地声明兼容模式；这只适合开发/迁移，不满足“本人 QQ 邮箱 + 操作者本人 QQ 邮箱”安全要求。此时 Bot 管理员可以在群内用 `qgverify` 把本群已声明的映射推进为 `verified`（记录 `verification_source=qbind:superuser`）；启用 SMTP 的部署里该指令同样接受 `pending_verification`（待真实群号审核）状态，Bot 管理员可据此跳过邮箱验证码，审计日志保留 `verification_source=qbind:superuser` 以便追溯。但该状态只表示 Bot 管理员可信裁定，不代表任何邮箱已通过验证。
+未启用邮箱认证时（配置不齐或显式 false），个人流程为 `qbind -> confirm_bind` 直通生效（`qbind:direct-pass`），不满足“本人 QQ 邮箱”安全要求，只适合开发/迁移期；群流程 `qgbind -> qgconfirm` 仍保存本地声明，需 Bot 管理员用 `qgverify` 推进为 `verified`（记录 `verification_source=qbind:superuser`）。启用 SMTP 的部署里该指令同样接受 `pending_verification`（待真实群号审核）状态，Bot 管理员可据此跳过邮箱验证码，审计日志保留 `verification_source=qbind:superuser` 以便追溯。但 `qbindverify`/`qgverify` 状态只表示 Bot 管理员可信裁定，不代表任何邮箱已通过验证。
 
 ## 使用前身份门禁
 
@@ -84,7 +84,7 @@ QBIND_DATA_DIR=<本机数据目录>
 QBIND_GENSOKYO_API_URL=http://<本机回环地址>:<映射服务端口>
 QBIND_GENSOKYO_TIMEOUT=5
 QBIND_USE_MARKDOWN=true
-QBIND_EMAIL_REQUIRED=true
+QBIND_EMAIL_REQUIRED=（可省略：四件齐自动启用邮箱验证；true/false 显式强制）
 QBIND_SMTP_HOST=<服务商 SMTP 主机>
 QBIND_SMTP_PORT=465
 QBIND_SMTP_SSL=true

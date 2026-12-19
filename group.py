@@ -562,7 +562,14 @@ def _request_result_message(request: ConfirmationRequest) -> str:
     if request.result_code == "verified":
         return "✅ 本群群绑定已在本地验证；待同 Bot 个人绑定验证完成后成对同步远端映射。"
     if request.result_code == "verified_synced":
-        return "✅ 群绑定已验证，个人与群的远端映射均已明确同步。"
+        from . import _reconcile_tail_note
+
+        return (
+            "✅ 群绑定已验证，个人与群的远端映射均已明确同步。"
+            + _reconcile_tail_note(
+                request.bot_scope, request.candidate_id or ""
+            )
+        )
     if request.result_code == "group_verified_sync_pending":
         # C-10：修 #29 后的新结果码，收据与库态一致。
         return (
@@ -1536,11 +1543,14 @@ async def qgcode_handler(
     group_label = " ".join(
         str(verified.group_name or "当前群").replace(chr(0), " ").split()
     ) or "当前群"
+    from . import _reconcile_tail_note
+
     summary = (
         "✅ 群绑定 QQ 邮箱认证完成\n"
         f"当前群：{group_label}\n"
         "个人与群的远端映射已同步生效；其他用户仍需完成各自的个人绑定。\n"
         "发送 qgstatus 可查看状态与操作按钮。"
+        + _reconcile_tail_note(scope, verified.real_group_id or group_id)
     )
     try:
         await qgcode.send(summary)
