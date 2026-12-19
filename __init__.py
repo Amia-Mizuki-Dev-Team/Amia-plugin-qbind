@@ -3056,6 +3056,11 @@ async def qbindcode_handler(
         )
     if outcome in {"takeover", "takeover_sync_pending", "takeover_deferred"}:
         # C-09：顶替成功回执（掩码 + 审计声明）；远端未完成时补 C-02 尾句。
+        await _su_record(
+            "顶替成功",
+            trigger_user=user_id,
+            trigger_group=getattr(event, "group_id", None),
+        )
         if outcome == "takeover_sync_pending":
             takeover_tail = (
                 "\n> ⚠️ 远端映射暂未同步完成，不影响新绑定；"
@@ -3091,6 +3096,11 @@ async def qbindcode_handler(
                 _personal_action_buttons(user_id),
             )
         )
+    await _su_record(
+        "绑定成功",
+        trigger_user=user_id,
+        trigger_group=getattr(event, "group_id", None),
+    )
     await qbindcode.finish(
         _reply(
             "### ✅ 个人 QQ 绑定已完成邮箱认证\n\n"
@@ -3432,6 +3442,13 @@ async def _execute_personal_unbind(
             error=str(error),
         )
         return _request_message(failed or request)
+    # 走到这里说明本地解绑已收口（complete_confirmation unbound），四种
+    # 远端去向都算「解绑」成功；失败路径在上面已全部提前 return。
+    await _su_record(
+        "解绑",
+        trigger_user=user_id,
+        trigger_group=getattr(event, "group_id", None),
+    )
     if outcome == rebind.RELEASE_CLEANED:
         return C_UNBOUND_CLEAN
     if outcome == rebind.RELEASE_DISABLED:
@@ -3603,6 +3620,38 @@ async def _start_cleanup() -> None:
 
 _core = require("amia_core")
 registry = _core.registry
+
+SU_PLUGIN_ID = "Amia-plugin-qbind"
+"""上报归属插件 id = nonebot 目录插件名（与 hook 路线口径同键，su 总览可对齐）。"""
+
+
+async def _su_record(
+    feature: str,
+    *,
+    delta: int = 1,
+    trigger_user: object = None,
+    trigger_group: object = None,
+) -> None:
+    """Phase B 显式遥测上报（Amia-plugin-Summary 设计 B6 统一代码段）。
+
+    Provider 缺失 / 调用异常一律静默降级——遥测绝不影响绑定业务。
+    """
+    try:
+        provider = registry.get_stats_provider("summary")
+        if provider is None:
+            return
+        await _core.call_provider_safe(
+            provider.record,
+            feature=feature,
+            plugin=SU_PLUGIN_ID,
+            delta=delta,
+            source="explicit",
+            trigger_user=None if trigger_user is None else str(trigger_user),
+            trigger_group=None if trigger_group is None else str(trigger_group),
+        )
+    except Exception as exc:  # noqa: BLE001 - 遥测失败绝不冒泡进业务
+        logger.debug(f"[qbind] 遥测上报失败（忽略）: feature={feature!r} err={exc!r}")
+
 from .identity import QbindIdentityResolver
 
 
