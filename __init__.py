@@ -1217,6 +1217,12 @@ def _request_message(request: ConfirmationRequest) -> str:
             "✅ 已记下 QQ 号（本地声明，尚未同步远端）。\n"
             "发 `qbindcode <6位验证码>` 完成验证，验证后自动可用。"
         )
+    if request.result_code == "direct_verified":
+        # #85 n-c：直通结果码的重放口径，不谎报也不留通用兜底行。
+        return (
+            "✅ 已绑定并生效（本部署未启用邮箱验证）。\n"
+            "如需核对远端映射，管理员可执行：批量重同步用户映射 对账"
+        )
     if request.result_code == "unbound":
         # C-01 改口径（文案=动作）：重放旧请求时不声称「正在清理」。
         return "✅ 本地已撤销；远端映射请 Bot 管理员执行：批量重同步用户映射 对账 清理"
@@ -1669,6 +1675,113 @@ def _reconcile_tail_note(scope: str, canonical: str) -> str:
     return f"\n> 对账柄：scope …{scope_tail}，绑定目标 …{canonical_tail}"
 
 
+class _DirectPassRollbackFailedError(QbindStorageError):
+    """n-b：直通生效写了行后回滚失败——回执不得再称「数据没有改动」，
+    必须指向对账。该行已打 direct_pass_rollback_failed 审计标记。"""
+
+
+async def _direct_pass_effectuate(
+    scope: str, user_id: str, candidate: str, operation_id: str
+) -> str:
+    """非邮箱模式当场生效的原语（#85 n-a）：confirm 直通段与 bind 的
+    declared 同值分支共用，不复制逻辑。
+
+    declare→verify（qbind:direct-pass）→远端同步（政策③失败标 sync_pending）。
+    n-b：verify 前置异常回滚本段写入的行；回滚自身失败打审计标记并抛
+    _DirectPassRollbackFailedError。返回成功回执文本。
+    """
+
+    store = get_store()
+    declared_here = False
+    try:
+        record = store.get_personal(scope, user_id)
+        if record is None or record.binding_status == PERSONAL_REVOKED:
+            store.declare_personal(
+                bot_scope=scope,
+                external_user_id=user_id,
+                canonical_user_id=candidate,
+                bound_by_user_id=user_id,
+                verification_source="qbind:direct-pass",
+                operation_id=operation_id,
+            )
+            declared_here = True
+        store.verify_personal(
+            bot_scope=scope,
+            external_user_id=user_id,
+            verified_by=user_id,
+            verification_source="qbind:direct-pass",
+            operation_id=operation_id,
+        )
+    except (BindingConflictError, QbindStorageError):
+        if declared_here:
+            try:
+                store.revert_personal_declaration(
+                    bot_scope=scope,
+                    external_user_id=user_id,
+                    canonical_user_id=candidate,
+                    reason_code="direct_pass_rollback",
+                    operation_id=operation_id,
+                )
+            except QbindStorageError:
+                logger.exception("direct pass rollback failed; marking row for reconciliation")
+                try:
+                    store.mark_remote_sync_error(
+                        bot_scope=scope,
+                        external_id=user_id,
+                        mapping_kind=MAPPING_PERSONAL,
+                        reason_code="direct_pass_rollback_failed",
+                        operation_id=operation_id,
+                    )
+                except QbindStorageError:
+                    logger.exception("direct pass rollback marker failed")
+                raise _DirectPassRollbackFailedError(
+                    "direct_pass_rollback_failed"
+                ) from None
+        raise
+    sync_note = ""
+    try:
+        await sync_verified_personal_mapping(scope, user_id)
+    except (GensokyoMappingError, QbindStorageError):
+        # 直通生效不等远端：本地 verified 保留，远端按政策③标 sync_pending。
+        logger.exception("direct-pass binding remote sync failed")
+        try:
+            store.mark_remote_sync_error(
+                bot_scope=scope,
+                external_id=user_id,
+                mapping_kind=MAPPING_PERSONAL,
+                reason_code="sync_pending",
+                operation_id=operation_id,
+            )
+        except QbindStorageError:
+            logger.exception("direct-pass sync marker failed")
+            sync_note = (
+                "\n> 远端映射未同步，本地补记重试标记也失败；"
+                "请 Bot 管理员执行：批量重同步用户映射 对账。"
+            )
+        else:
+            sync_note = (
+                "\n> 远端映射未同步，稍后自动重试；"
+                "管理员也可执行：批量重同步用户映射。"
+            )
+    return (
+        "### ✅ 已绑定并生效\n\n"
+        f"> QQ `{candidate}` 已绑定到当前身份，立即可用"
+        "（本部署未启用邮箱验证）。\n"
+        "> 下一步：需要群绑定时，由群主/群管理员在群里发送 "
+        "`qgbind <真实群号>`。"
+        + sync_note
+        + _reconcile_tail_note(scope, candidate)
+    )
+
+
+DIRECT_PASS_ROLLBACK_RECEIPT = (
+    "### ❌ 直接生效未完成\n\n"
+    "> 本地记录已经写入，但自动回退失败，绑定未生效。"
+    "请 Bot 管理员执行：批量重同步用户映射 对账 处理后，"
+    "重新发送 `qbind <QQ号>`。"
+)
+
+
 bind = on_command("qbind", priority=5, block=True)
 
 
@@ -1847,21 +1960,58 @@ async def bind_handler(
                 and current.canonical_user_id == candidate
             ):
                 if email_verification_required():
-                    declared_hint = (
-                        "> 声明尚未同步到远端；发送 `qbindcode <6位验证码>` "
-                        "完成邮箱验证后自动可用。"
+                    await bind.finish(
+                        _reply(
+                            "### ℹ️ 当前个人身份仍为声明状态\n\n"
+                            "> 声明尚未同步到远端；发送 `qbindcode <6位验证码>` "
+                            "完成邮箱验证后自动可用。",
+                            _personal_action_buttons(user_id),
+                        )
                     )
-                else:
-                    declared_hint = (
-                        "> 发送 `confirm_bind` 或重新发送 `qbind <QQ号>` "
-                        "即可直接生效（当前部署未启用邮箱验证）。"
+                # n-a：非邮箱模式当场直通生效（与 confirm 直通段同原语），
+                # 不再承诺「重新发送 qbind 即可生效」的假路径。
+                pending = get_store().find_confirmation(
+                    request_kind="personal_bind",
+                    bot_scope=scope,
+                    actor_user_id=user_id,
+                    external_user_id=user_id,
+                )
+                op_id = (
+                    pending.request_id
+                    if pending is not None and pending.status == REQUEST_PENDING
+                    else "qbind-resend"
+                )
+                try:
+                    receipt = await _direct_pass_effectuate(
+                        scope, user_id, candidate, op_id
+                    )
+                except _DirectPassRollbackFailedError:
+                    logger.error(
+                        "QBind bind direct pass incomplete; "
+                        "reason_code=direct_pass_rollback_failed"
+                    )
+                    receipt = DIRECT_PASS_ROLLBACK_RECEIPT
+                except BindingConflictError:
+                    logger.exception("bind direct pass hit a mapping conflict")
+                    receipt = (
+                        "### ❌ 这个 QQ 号与现有绑定冲突，未能生效\n\n"
+                        "> 请核对填写的 QQ；也可以先 `qunbind` 解绑再重绑。"
+                    )
+                except QbindStorageError:
+                    logger.exception("bind direct pass save failed")
+                    receipt = (
+                        "### ❌ 直接生效失败\n\n> 请稍后重试；持续失败请让 Bot 管理员查看运行日志。"
+                    )
+                if (
+                    pending is not None
+                    and pending.status == REQUEST_PENDING
+                    and "已绑定并生效" in receipt
+                ):
+                    get_store().complete_confirmation(
+                        pending.request_id, result_code="direct_verified"
                     )
                 await bind.finish(
-                    _reply(
-                        "### ℹ️ 当前个人身份仍为声明状态\n\n"
-                        + declared_hint,
-                        _personal_action_buttons(user_id),
-                    )
+                    _reply(receipt, _personal_action_buttons(user_id))
                 )
             if current.binding_status == PERSONAL_UNBIND_PENDING:
                 await bind.finish(
@@ -2221,41 +2371,25 @@ async def confirm_handler(
     # #83：邮箱模式未启用（缺配置自动回退或显式关闭）→ confirm 直通生效。
     # 任何环节不发码、不索要 qbindcode；缺 code_secret 也不会到达 mail 层。
     try:
-        store = get_store()
-        store.declare_personal(
-            bot_scope=scope,
-            external_user_id=user_id,
-            canonical_user_id=candidate,
-            bound_by_user_id=user_id,
-            verification_source="qbind:direct-pass",
-            operation_id=request.request_id,
+        receipt = await _direct_pass_effectuate(
+            scope, user_id, candidate, request.request_id
         )
-        store.verify_personal(
-            bot_scope=scope,
-            external_user_id=user_id,
-            verified_by=user_id,
-            verification_source="qbind:direct-pass",
-            operation_id=request.request_id,
+    except _DirectPassRollbackFailedError:
+        # n-b：行已写入但回退失败——不再谎称「数据没有改动」，给对账出口。
+        logger.error(
+            "QBind direct pass incomplete; reason_code=direct_pass_rollback_failed"
         )
-        sync_note = ""
-        try:
-            await sync_verified_personal_mapping(scope, user_id)
-        except (GensokyoMappingError, QbindStorageError):
-            # 直通生效不等远端：本地 verified 保留，远端按政策③标 sync_pending。
-            logger.exception("direct-pass binding remote sync failed")
-            store.mark_remote_sync_error(
-                bot_scope=scope,
-                external_id=user_id,
-                mapping_kind=MAPPING_PERSONAL,
-                reason_code="sync_pending",
-                operation_id=request.request_id,
+        get_store().complete_confirmation(
+            request.request_id,
+            result_code="failed",
+            status=REQUEST_FAILED,
+            error="direct_pass_rollback_failed",
+        )
+        await confirm.finish(
+            _reply(
+                DIRECT_PASS_ROLLBACK_RECEIPT,
+                _personal_action_buttons(user_id, include_unbind=False),
             )
-            sync_note = (
-                "\n> 远端映射未同步，稍后自动重试；"
-                "管理员也可执行：批量重同步用户映射。"
-            )
-        store.complete_confirmation(
-            request.request_id, result_code="direct_verified"
         )
     except (BindingConflictError, QbindStorageError) as error:
         if isinstance(error, BindingConflictError):
@@ -2273,17 +2407,11 @@ async def confirm_handler(
         await confirm.finish(
             _reply(_request_message(failed or request), _personal_action_buttons(user_id))
         )
+    get_store().complete_confirmation(
+        request.request_id, result_code="direct_verified"
+    )
     await confirm.finish(
-        _reply(
-            "### ✅ 已绑定并生效\n\n"
-            f"> QQ `{candidate}` 已绑定到当前身份，立即可用"
-            "（本部署未启用邮箱验证）。\n"
-            "> 下一步：需要群绑定时，由群主/群管理员在群里发送 "
-            "`qgbind <真实群号>`。"
-            + sync_note
-            + _reconcile_tail_note(scope, candidate),
-            _personal_action_buttons(user_id),
-        )
+        _reply(receipt, _personal_action_buttons(user_id))
     )
 
 
@@ -2907,6 +3035,7 @@ async def qbindcode_handler(
                 "### ⚠️ 本地验证已通过（绑定已可用）\n\n"
                 "> 远端映射同步失败，稍后自动重试；"
                 "管理员也可执行：批量重同步用户映射。"
+                + _reconcile_tail_note(scope, candidate)
             )
         else:
             # m-2：政策③关闭时本次已回滚——不得谎报「本地已验证」。
@@ -2952,11 +3081,8 @@ async def qbindcode_handler(
                 f"> 已把 QQ {_mask_qq(candidate)} 的绑定转移到当前身份"
                 "（原绑定已撤销，凭邮箱验证完成，操作已留审计）。"
                 + takeover_tail
-                + (
-                    _reconcile_tail_note(scope, candidate)
-                    if outcome == "takeover"
-                    else ""
-                ),
+                # n-c：sync_pending/deferred 回执同样带柄，对账时可直接比对。
+                + _reconcile_tail_note(scope, candidate),
                 _personal_action_buttons(user_id),
             )
         )
@@ -2966,7 +3092,8 @@ async def qbindcode_handler(
                 "### ⚠️ 本地验证已通过（绑定已可用）\n\n"
                 f"> 已验证 QQ：{_mask_qq(str(verified.canonical_user_id or candidate))}\n"
                 "> 远端映射同步失败，稍后自动重试；"
-                "管理员也可执行：批量重同步用户映射。",
+                "管理员也可执行：批量重同步用户映射。"
+                + _reconcile_tail_note(scope, candidate),
                 _personal_action_buttons(user_id),
             )
         )

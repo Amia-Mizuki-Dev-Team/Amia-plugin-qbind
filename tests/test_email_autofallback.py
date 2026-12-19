@@ -14,12 +14,10 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_acceptance_matrix import (
     FakeEvent,
-    FinishSignal,
     PlainArg,
     capture_handler,
     run,
@@ -90,6 +88,7 @@ class AutoFallbackBase(unittest.TestCase):
             external_user_id=USER,
         )
         self.assertIsNotNone(request)
+        self.last_request = request
         return run(
             capture_handler(
                 qbind.confirm,
@@ -182,6 +181,110 @@ class TestAutoFallback(AutoFallbackBase):
             message = self.bind_and_confirm()
         self.assertIn(f"对账柄：scope …{SCOPE[-4:]}", message)
         self.assertIn(f"绑定目标 …{QQ[-4:]}", message)
+
+
+class TestDirectPassRollback(AutoFallbackBase):
+    """#85 n-a/n-b：行为级断库态——二次 qbind 不再循环、失败路径不留残留。"""
+
+    def test_second_qbind_with_declared_row_passes_through(self):
+        # n-a：email-off 且同 QQ 已有 declared 行 → 再次 qbind 当场直通生效。
+        store = qbind.get_store()
+        store.declare_personal(
+            bot_scope=SCOPE,
+            external_user_id=USER,
+            canonical_user_id=QQ,
+            bound_by_user_id=USER,
+            verification_source="test:legacy",
+        )
+        with self.neutral_env():
+            qbind.set_email_service(self.service(complete=False))
+            message = run(
+                capture_handler(
+                    qbind.bind, qbind.bind_handler, FakeEvent(USER), None, PlainArg(QQ)
+                )
+            )
+        self.assertIn("已绑定并生效", message)
+        record = store.get_personal(SCOPE, USER)
+        self.assertEqual(record.binding_status, "verified")
+        self.assertEqual(record.verification_source, "qbind:direct-pass")
+        self.assertEqual(self.mapping.personal_set_calls, [(USER, QQ)])
+        # 第三次 qbind 命中 verified 同值短路（重同步卡），不再落回提示循环。
+        qbind._last_cmd_time.clear()
+        with self.neutral_env():
+            second = run(
+                capture_handler(
+                    qbind.bind, qbind.bind_handler, FakeEvent(USER), None, PlainArg(QQ)
+                )
+            )
+        self.assertIn("远端用户映射已同步", second)
+        self.assertIn("对账柄", second)
+
+    def test_declare_then_failure_rolls_back_no_active_row(self):
+        # n-b：declare 后异常 → revert 成功，库内不留 declared/verified。
+        from src.plugins.qbind import storage as storage_mod
+
+        store = qbind.get_store()
+        original_verify = store.verify_personal
+
+        def boom_verify(**kwargs):
+            raise storage_mod.QbindStorageError("simulated verify failure")
+
+        store.verify_personal = boom_verify
+        try:
+            with self.neutral_env():
+                qbind.set_email_service(self.service(complete=False))
+                message = self.bind_and_confirm()
+        finally:
+            store.verify_personal = original_verify
+        self.assertIn("本次操作未完成", message)
+        record = store.get_personal(SCOPE, USER)
+        self.assertTrue(record is None or record.binding_status == "revoked")
+
+    def test_rollback_failure_marks_row_and_reports_truthfully(self):
+        # n-b：回滚也失败 → 行打 direct_pass_rollback_failed 审计标记，
+        # 回执承认「本地记录已写入」并给对账出口，不称「没有改动」。
+        from src.plugins.qbind import storage as storage_mod
+
+        store = qbind.get_store()
+        original_verify = store.verify_personal
+        original_revert = store.revert_personal_declaration
+
+        def boom_verify(**kwargs):
+            raise storage_mod.QbindStorageError("simulated verify failure")
+
+        def boom_revert(**kwargs):
+            raise storage_mod.QbindStorageError("simulated revert failure")
+
+        store.verify_personal = boom_verify
+        store.revert_personal_declaration = boom_revert
+        try:
+            with self.neutral_env():
+                qbind.set_email_service(self.service(complete=False))
+                message = self.bind_and_confirm()
+        finally:
+            store.verify_personal = original_verify
+            store.revert_personal_declaration = original_revert
+        self.assertIn("直接生效未完成", message)
+        self.assertIn("批量重同步用户映射 对账", message)
+        record = store.get_personal(SCOPE, USER)
+        self.assertEqual(record.binding_status, "declared")
+        self.assertEqual(record.last_error, "direct_pass_rollback_failed")
+        request = store.get_confirmation(self.last_request.request_id)
+        self.assertEqual(request.status, "failed")
+        self.assertEqual(request.result_code, "failed")
+
+
+class TestReconcileTail(AutoFallbackBase):
+    def test_direct_verified_request_replay_maps_honestly(self):
+        # n-c：direct_verified 结果码在请求重放路径有诚实映射。
+        with self.neutral_env():
+            qbind.set_email_service(self.service(complete=False))
+            self.bind_and_confirm()
+        request = qbind.get_store().get_confirmation(self.last_request.request_id)
+        self.assertEqual(request.result_code, "direct_verified")
+        text = qbind._request_message(request)
+        self.assertIn("已绑定并生效", text)
+        self.assertNotIn("请求状态", text)
 
 
 if __name__ == "__main__":

@@ -931,13 +931,18 @@ class TestPersonalAcceptance(AcceptanceBase):
             )
         )
 
-        self.assertIn("仍为声明状态", message)
-        self.assertNotIn("映射已同步", message)
-        # declared 不写 GSK（6741305）：注入的 set_error 根本不会被触发。
-        self.assertEqual(self.mapping.set_calls, [])
+        # n-a：非邮箱模式下 declared 同值再 qbind → 当场直通生效；
+        # 注入远端故障 → 本地保留 verified + sync_pending 提示（政策③）。
+        self.assertIn("已绑定并生效", message)
+        self.assertIn("远端映射未同步", message)
+        self.assertNotIn("远端用户映射已同步", message)
+        self.assertEqual(self.mapping.set_calls, [("890779556", "2338680148")])
         self.assertEqual(
-            qbind.get_binding_status("890779556", "bot-a"), qbind.storage.PERSONAL_DECLARED
+            qbind.get_binding_status("890779556", "bot-a"),
+            qbind.storage.PERSONAL_VERIFIED,
         )
+        record = qbind.get_store().get_personal("bot-a", "890779556")
+        self.assertEqual(record.last_error, "sync_pending")
 
     def test_remote_mapping_is_compensated_when_local_declaration_fails(self):
         store = qbind.get_store()

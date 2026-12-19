@@ -2,6 +2,26 @@
 
 All notable changes to QBind are documented here.
 
+## [2026-12-19 #85 微修轮]
+
+### Fixed
+- n-a：非邮箱模式下「已有 declared 同值行」的用户再次 `qbind` 不再收到
+  「重新发送即可生效」的假承诺——该分支当场执行 direct-pass 原语
+  （declare/verify/同步与 confirm 直通段共用同一实现），库态直接推进为
+  `verified`；历史 pending 确认请求存在时一并收口为 `direct_verified`。
+- n-b：直通段 declare 后异常现在回滚本次写入（`revert_personal_declaration`，
+  reason_code=direct_pass_rollback）；回滚自身失败给诚实回执
+  （「本地记录已写入、自动回退失败」+ 对账出口），并把该行标记
+  `direct_pass_rollback_failed` 留审计，不再出现「没有改动任何数据」与库态矛盾。
+- n-c：`direct_verified` 结果码补 `_request_message` 映射（重放不谎报）；
+  takeover_sync_pending/takeover_deferred/sync_pending/C-08 回执统一带对账柄；
+  直通段 `complete_confirmation` 弃用返回值清理。
+
+### Tests
+- 行为级用例（断库态）：同 QQ declared 二次 qbind 直通生效+三次重同步短路；
+  declare 后异常回滚无残留 active 行；回滚失败标记+诚实回执+请求 failed；
+  direct_verified 重放映射。244 全绿。
+
 ## [2026-12-19 #83+#81 合并批]
 
 ### Changed
