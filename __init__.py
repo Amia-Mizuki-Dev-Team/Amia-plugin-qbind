@@ -108,21 +108,33 @@ __plugin_meta__ = PluginMetadata(
                 "trigger_method": "指令",
                 "trigger_condition": "qbind / confirm_bind / cancel_bind / qunbind / qbindcode / qbind帮助",
                 "brief_des": "绑定、确认、解绑 QQ 与平台账号映射",
-                "detail_des": "qbind <QQ号> 发起绑定；confirm_bind 确认；cancel_bind 中断流程；qunbind 解绑；qbindcode 获取验证码；qbind帮助 查看说明"
+                "detail_des": "qbind <QQ号> 发起绑定；confirm_bind 确认；cancel_bind 中断流程；qunbind 解绑；qbindcode 获取验证码；qbind帮助 查看说明",
+                "human": "发「qbind <QQ号>」发起，「confirm_bind」确认绑好账号",
+                "emoji": "👤",
+                "human": "发「qbind <QQ号>」发起绑定，「confirm_bind」确认",
+                "emoji": "🔗"
             },
             {
                 "func": "群身份绑定",
                 "trigger_method": "指令",
                 "trigger_condition": "qgbind / qgconfirm / qgcode / qgstatus / qgrebind / qgcancel / qgunbind / qgverify",
                 "brief_des": "绑定与查询群空间内的账号映射",
-                "detail_des": "qgbind <群号> 发起群绑定；qgconfirm 确认；qgcode 取验证码；qgstatus 查状态；qgrebind 换绑；qgcancel/qgunbind 取消或解绑；qgverify 管理员核验"
+                "detail_des": "qgbind <群号> 发起群绑定；qgconfirm 确认；qgcode 取验证码；qgstatus 查状态；qgrebind 换绑；qgcancel/qgunbind 取消或解绑；qgverify 管理员核验",
+                "human": "发「qgbind <群号>」绑群，「qgstatus」查绑定状态",
+                "emoji": "👥",
+                "human": "发「qgbind <群号>」绑群，「qgstatus」查群绑定状态",
+                "emoji": "👥"
             },
             {
                 "func": "绑定管理审计",
                 "trigger_method": "指令",
                 "trigger_condition": "qbindverify / qbindaudit / 批量重同步用户映射",
                 "brief_des": "管理员核验、顶替审计与映射重同步",
-                "detail_des": "qbindverify 核验绑定；qbindaudit <QQ号> 查顶替审计链；批量重同步用户映射 预览/执行/对账批量重建映射（均为管理员权限）"
+                "detail_des": "qbindverify 核验绑定；qbindaudit <QQ号> 查顶替审计链；批量重同步用户映射 预览/执行/对账批量重建映射（均为管理员权限）",
+                "human": "管理员发「qbindaudit <QQ号>」查顶替审计链",
+                "emoji": "🕵️",
+                "human": "管理员发「qbindaudit <QQ号>」查顶替审计链",
+                "emoji": "🕵️"
             },
         ],
     },
