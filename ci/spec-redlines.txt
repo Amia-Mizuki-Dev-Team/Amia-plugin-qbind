@@ -1,0 +1,17 @@
+# L1 通用类别红线清单（入库公开；类别清单的真源即本文件，脚本不内建副本）。
+# 本文件可公开的前提：只允许类别级模式；禁止出现本项目专有字符串（真实仓库名、
+# 真实端点与端口、真实密钥变量名、真实服务域名、真实表名前缀）。
+# 项目专有模式走 L2：经 repository secret SPEC_REDLINE_B64（Base64）注入，CI 解码到
+# runner 临时文件后以 --redlines 追加，不进仓库；变更权限与审计留在 GitHub 侧。
+# 官方核实：除 GITHUB_TOKEN 外，secrets 不会传给 fork PR 的 runner（docs.github.com
+# use-secrets 页），故私有层仅在 push / schedule 生效。
+# 行语法：<正则> | sev=block|warn | owner=<角色> | note=<理由>；# 开头与空行忽略；
+# 未知键与非法正则报错并带 文件名:行号。
+(?:10|192\.168|172\.(?:1[6-9]|2[0-9]|3[01]))\.\d{1,3}\.\d{1,3}(?::\d+)? | sev=block | owner=spec | note=内网 IPv4 或端点
+(?i)\blocal\s?host\b | sev=block | owner=spec | note=回环主机名
+(?i)\b(?:api[_-]?token|access[_-]?token|token|secret|passwd|password|credential|api[_-]?key)\b["' ]*[:=]["' ]*[A-Za-z0-9][A-Za-z0-9._+\-/]{7,} | sev=block | owner=spec | note=凭据赋值疑似真值
+[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+ | sev=block | owner=spec | note=邮箱形态
+(?i)\bcreate\s+table\b|\bselect\s+\S+\s+from\b | sev=block | owner=spec | note=建表或查询语句
+(?<![A-Za-z])[A-Za-z]:[\\/][A-Za-z0-9_.\- ]+[\\/]|/(?:home|root|var|Users)/[A-Za-z0-9_.\-]+/ | sev=block | owner=spec | note=绝对开发路径
+\b\d{9,}\b | sev=block | owner=spec | note=长纯数字串（疑似群号或账号）
+(?i)-----begin [a-z ]*private key-----|\bAKIA[0-9A-Z]{16}\b|\b[0-9a-f]{40,}\b | sev=block | owner=spec | note=常见密钥编码形态

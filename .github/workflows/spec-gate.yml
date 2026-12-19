@@ -1,0 +1,18 @@
+name: spec-gate
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  spec-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run whitepaper spec gate
+        env:
+          PYTHONUTF8: "1"
+        run: python ci/spec_check.py --component README.md --redlines ci/spec-redlines.txt
