@@ -363,7 +363,11 @@ def set_email_service(service: QbindEmailService) -> None:
 
 
 def email_verification_required() -> bool:
-    """Return whether new bindings must complete QQ-mail verification."""
+    """Return whether new bindings must complete QQ-mail verification.
+
+    判定单点在 QbindEmailService.required（#83）：显式 QBIND_EMAIL_REQUIRED
+    优先；未显式设置时按 SMTP 四件套齐全自动启用，缺配置自动回退直通绑定。
+    """
 
     return bool(_email_service.required)
 
@@ -1656,6 +1660,15 @@ async def sync_verified_pair(
             ) from error
 
 
+def _reconcile_tail_note(scope: str, canonical: str) -> str:
+    """#81：远端同步类回执附对账柄——bot scope/canonical 各留尾 4 位掩码，
+    双库或双 scope 出现分歧时肉眼可辨，报障直接带这行。"""
+
+    scope_tail = str(scope)[-4:] or "----"
+    canonical_tail = str(canonical)[-4:] or "----"
+    return f"\n> 对账柄：scope …{scope_tail}，绑定目标 …{canonical_tail}"
+
+
 bind = on_command("qbind", priority=5, block=True)
 
 
@@ -1766,7 +1779,8 @@ async def bind_handler(
                 await bind.finish(
                     _reply(
                         "### ✅ 远端用户映射已同步\n\n"
-                        "> 当前个人绑定状态未更改。",
+                        "> 当前个人绑定状态未更改。"
+                        + _reconcile_tail_note(scope, candidate),
                         _personal_action_buttons(user_id),
                     )
                 )
@@ -1832,10 +1846,20 @@ async def bind_handler(
                 current.binding_status == PERSONAL_DECLARED
                 and current.canonical_user_id == candidate
             ):
+                if email_verification_required():
+                    declared_hint = (
+                        "> 声明尚未同步到远端；发送 `qbindcode <6位验证码>` "
+                        "完成邮箱验证后自动可用。"
+                    )
+                else:
+                    declared_hint = (
+                        "> 发送 `confirm_bind` 或重新发送 `qbind <QQ号>` "
+                        "即可直接生效（当前部署未启用邮箱验证）。"
+                    )
                 await bind.finish(
                     _reply(
                         "### ℹ️ 当前个人身份仍为声明状态\n\n"
-                        "> 声明尚未同步到远端；发送 `qbindcode <6位验证码>` 完成邮箱验证后自动可用。",
+                        + declared_hint,
                         _personal_action_buttons(user_id),
                     )
                 )
@@ -2194,17 +2218,44 @@ async def confirm_handler(
                 _personal_email_code_buttons(user_id),
             )
         )
+    # #83：邮箱模式未启用（缺配置自动回退或显式关闭）→ confirm 直通生效。
+    # 任何环节不发码、不索要 qbindcode；缺 code_secret 也不会到达 mail 层。
     try:
-        get_store().declare_personal(
+        store = get_store()
+        store.declare_personal(
             bot_scope=scope,
             external_user_id=user_id,
             canonical_user_id=candidate,
             bound_by_user_id=user_id,
-            verification_source="qbind:declared",
+            verification_source="qbind:direct-pass",
             operation_id=request.request_id,
         )
-        completed = get_store().complete_confirmation(
-            request.request_id, result_code="declared"
+        store.verify_personal(
+            bot_scope=scope,
+            external_user_id=user_id,
+            verified_by=user_id,
+            verification_source="qbind:direct-pass",
+            operation_id=request.request_id,
+        )
+        sync_note = ""
+        try:
+            await sync_verified_personal_mapping(scope, user_id)
+        except (GensokyoMappingError, QbindStorageError):
+            # 直通生效不等远端：本地 verified 保留，远端按政策③标 sync_pending。
+            logger.exception("direct-pass binding remote sync failed")
+            store.mark_remote_sync_error(
+                bot_scope=scope,
+                external_id=user_id,
+                mapping_kind=MAPPING_PERSONAL,
+                reason_code="sync_pending",
+                operation_id=request.request_id,
+            )
+            sync_note = (
+                "\n> 远端映射未同步，稍后自动重试；"
+                "管理员也可执行：批量重同步用户映射。"
+            )
+        store.complete_confirmation(
+            request.request_id, result_code="direct_verified"
         )
     except (BindingConflictError, QbindStorageError) as error:
         if isinstance(error, BindingConflictError):
@@ -2223,7 +2274,16 @@ async def confirm_handler(
             _reply(_request_message(failed or request), _personal_action_buttons(user_id))
         )
     await confirm.finish(
-        _reply(_request_message(completed or request), _personal_action_buttons(user_id))
+        _reply(
+            "### ✅ 已绑定并生效\n\n"
+            f"> QQ `{candidate}` 已绑定到当前身份，立即可用"
+            "（本部署未启用邮箱验证）。\n"
+            "> 下一步：需要群绑定时，由群主/群管理员在群里发送 "
+            "`qgbind <真实群号>`。"
+            + sync_note
+            + _reconcile_tail_note(scope, candidate),
+            _personal_action_buttons(user_id),
+        )
     )
 
 
@@ -2891,7 +2951,12 @@ async def qbindcode_handler(
                 "### ✅ 转移完成\n\n"
                 f"> 已把 QQ {_mask_qq(candidate)} 的绑定转移到当前身份"
                 "（原绑定已撤销，凭邮箱验证完成，操作已留审计）。"
-                + takeover_tail,
+                + takeover_tail
+                + (
+                    _reconcile_tail_note(scope, candidate)
+                    if outcome == "takeover"
+                    else ""
+                ),
                 _personal_action_buttons(user_id),
             )
         )
@@ -2909,7 +2974,8 @@ async def qbindcode_handler(
         _reply(
             "### ✅ 个人 QQ 绑定已完成邮箱认证\n\n"
             f"> 已验证 QQ：`{verified.canonical_user_id}`\n"
-            "> 远端映射已同步。后续群绑定必须由这个 QQ 对应的群主/群管理员邮箱完成。",
+            "> 远端映射已同步。后续群绑定必须由这个 QQ 对应的群主/群管理员邮箱完成。"
+            + _reconcile_tail_note(scope, candidate),
             _personal_action_buttons(user_id),
         )
     )

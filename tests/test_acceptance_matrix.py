@@ -643,13 +643,13 @@ class TestPersonalAcceptance(AcceptanceBase):
             )
         )
 
-        self.assertIn("本地声明", message)
+        # #83：未启用邮箱 → confirm 直通 VERIFIED 并同步远端。
+        self.assertIn("已绑定并生效", message)
         record = qbind.get_store().get_personal("bot-a", user_id)
         self.assertEqual(record.canonical_user_id, user_id)
-        self.assertEqual(record.binding_status, "declared")
-        # 政策（6741305）：declared 不写 GSK。
-        self.assertEqual(self.mapping.set_calls, [])
-        self.assertIsNone(qbind.get_verified_qq(user_id, "bot-a"))
+        self.assertEqual(record.binding_status, "verified")
+        self.assertEqual(self.mapping.set_calls, [(user_id, user_id)])
+        self.assertEqual(qbind.get_verified_qq(user_id, "bot-a"), user_id)
         self.assertIsNone(qbind.get_verified_qq(user_id, "bot-b"))
 
     def test_cross_bot_virtual_id_conflict_rejects_confirmation(self):
@@ -737,12 +737,12 @@ class TestPersonalAcceptance(AcceptanceBase):
             )
         )
 
-        self.assertIn("本地声明", str(message))
-        # 跨 Bot 同 pair 可复用声明；declared 阶段不写远端。
-        self.assertEqual(self.mapping.set_calls, [])
+        # #83：legacy（无邮箱配置）confirm 直通生效并同步远端同 pair。
+        self.assertIn("已绑定并生效", str(message))
+        self.assertEqual(self.mapping.set_calls, [(virtual_user_id, canonical_qq)])
         record = qbind.get_store().get_personal("bot-b", virtual_user_id)
         self.assertEqual(record.canonical_user_id, canonical_qq)
-        self.assertEqual(record.binding_status, "declared")
+        self.assertEqual(record.binding_status, "verified")
 
     def test_failed_confirmation_does_not_clear_other_bot_same_pair(self):
         virtual_user_id = "890779556"
@@ -823,22 +823,35 @@ class TestPersonalAcceptance(AcceptanceBase):
                 PlainArg(request.request_id),
             )
         )
-        self.assertIn("本地声明", message)
-        # 政策（6741305）：declared 不写 GSK；verified 由 qbindverify 提升。
-        self.assertEqual(self.mapping.set_calls, [])
+        # #83：无邮箱配置时 confirm 直通生效；qbindverify 仍用于历史 declared 行。
+        self.assertIn("已绑定并生效", message)
+        self.assertEqual(
+            self.mapping.set_calls, [("890779556", "2338680148")]
+        )
         self.assertEqual(
             qbind.get_store().get_personal("bot-a", "890779556").verification_source,
-            "qbind:declared",
+            "qbind:direct-pass",
         )
-        self.assertIsNone(qbind.get_verified_qq("890779556", "bot-a"))
+        self.assertEqual(qbind.get_verified_qq("890779556", "bot-a"), "2338680148")
 
+        store = qbind.get_store()
+        store.declare_personal(
+            bot_scope="bot-a",
+            external_user_id="legacy-declared-user",
+            canonical_user_id="2338680148",
+            bound_by_user_id="legacy-declared-user",
+            verification_source="test:legacy",
+            allow_verified_canonical_reuse=True,
+        )
         qbind.approve_personal_binding(
             self_id="bot-a",
-            user_id="890779556",
+            user_id="legacy-declared-user",
             verified_by="trusted-reviewer",
             verification_source="test:ownership-proof",
         )
-        self.assertEqual(qbind.get_verified_qq("890779556", "bot-a"), "2338680148")
+        self.assertEqual(
+            qbind.get_verified_qq("legacy-declared-user", "bot-a"), "2338680148"
+        )
 
     def test_same_qq_reapplies_gensokyo_type5_mapping_without_status_change(self):
         """Repeating `qbind` for the same QQ is a local no-op, not a type=5 replay.
@@ -1193,7 +1206,7 @@ class TestPersonalAcceptance(AcceptanceBase):
         self.assertEqual(result.status, qbind.storage.REQUEST_FAILED)
         self.assertEqual(self.mapping.set_calls, [])
 
-    def test_10_1_declaration_never_touches_remote_mapping(self):
+    def test_10_1_direct_pass_keeps_verified_when_remote_fails(self):
         self.mapping.set_error = GensokyoMappingError("timeout", retryable=True)
         request = qbind.get_store().create_confirmation(
             request_kind="personal_bind",
@@ -1212,13 +1225,15 @@ class TestPersonalAcceptance(AcceptanceBase):
                 PlainArg(request.request_id),
             )
         )
-        # 政策（6741305）：declared 不写远端，远端故障不影响本地声明落库。
-        self.assertIn("本地声明", message)
+        # #83+政策③：直通已生效，远端失败标 sync_pending 可重试。
+        self.assertIn("已绑定并生效", message)
+        self.assertIn("远端映射未同步", message)
         result = qbind.get_store().get_confirmation(request.request_id)
-        self.assertEqual(result.result_code, "declared")
-        self.assertEqual(self.mapping.set_calls, [])
+        self.assertEqual(result.result_code, "direct_verified")
+        self.assertEqual(self.mapping.set_calls, [("user-a", "1234567")])
         self.assertEqual(
-            qbind.get_real_qq("user-a", "bot-a"), "1234567"
+            qbind.get_binding_status("user-a", "bot-a"),
+            qbind.storage.PERSONAL_VERIFIED,
         )
 
     def test_10_1_pending_reference_blocks_compensation_clear(self):

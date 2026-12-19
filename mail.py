@@ -72,6 +72,15 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return value.strip().lower() not in {"0", "false", "no", "off"}
 
 
+def _env_tristate(name: str) -> Optional[bool]:
+    """#83：显式设置才给 True/False；未设置给 None（交给自动派生）。"""
+
+    value = _setting(name)
+    if value is None or not value.strip():
+        return None
+    return value.strip().lower() not in {"0", "false", "no", "off"}
+
+
 @dataclass(frozen=True)
 class SMTPConfig:
     host: str
@@ -84,8 +93,9 @@ class SMTPConfig:
     challenge_ttl_seconds: float
     max_attempts: int
     resend_cooldown_seconds: float
-    required: bool
-    code_secret: str
+    # None = 未显式设置：邮箱模式按「配置齐全自动派生」（#83，见 QbindEmailService.required）。
+    required: Optional[bool] = None
+    code_secret: str = ""
 
     @classmethod
     def from_env(cls) -> "SMTPConfig":
@@ -114,7 +124,7 @@ class SMTPConfig:
                 0.0,
                 float(_setting("QBIND_EMAIL_RESEND_COOLDOWN", "60") or "60"),
             ),
-            required=_env_bool("QBIND_EMAIL_REQUIRED", False),
+            required=_env_tristate("QBIND_EMAIL_REQUIRED"),
             # SMTP 密码不再兼任验证码 HMAC 密钥：自动顶替放大伪造验证码的影响面，
             # 签名密钥必须独立配置（QBIND_EMAIL_CODE_SECRET），缺失时拒发码。
             code_secret=_setting("QBIND_EMAIL_CODE_SECRET", "") or "",
@@ -427,7 +437,23 @@ class QbindEmailService:
 
     @property
     def required(self) -> bool:
-        return self.config.required
+        """#83 邮箱模式判定单点：注入显式值 > env 显式值 > 配置齐全自动派生。
+
+        没配邮箱就自动回退为直通绑定（不发码、不索要 qbindcode）；
+        host+user+password+code_secret 四件配齐就自动启用邮箱验证；
+        QBIND_EMAIL_REQUIRED 显式 true/false 优先于派生（生产 from_env 已把它
+        写进 config.required）；true+缺配置=发码明确报错，不静默直通。
+        """
+
+        env_value = _env_tristate("QBIND_EMAIL_REQUIRED")
+        if self.config.required is not None:
+            return self.config.required
+        if env_value is not None:
+            return env_value
+        cfg = self.config
+        return bool(
+            cfg.host and cfg.username and cfg.password and cfg.code_secret
+        )
 
     def ensure_configured(self) -> None:
         if not self.config.configured or not self.config.code_secret:
