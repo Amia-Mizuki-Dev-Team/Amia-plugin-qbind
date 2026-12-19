@@ -2404,6 +2404,13 @@ async def confirm_handler(
     get_store().complete_confirmation(
         request.request_id, result_code="direct_verified"
     )
+    # 直通已生效=绑定确定成功：补「绑定成功」遥测。与 qbindcode 邮箱路径的三个
+    # 上报点互斥——本路径不发码，qbindcode 处理器不可能对同一绑定再计数。
+    await _su_record(
+        "绑定成功",
+        trigger_user=user_id,
+        trigger_group=getattr(event, "group_id", None),
+    )
     await confirm.finish(
         _reply(receipt, _personal_action_buttons(user_id))
     )
